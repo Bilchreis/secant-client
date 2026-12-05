@@ -4,7 +4,7 @@ defmodule SecantClient.NodeServices do
   `SecantClient.TcpConnection` and `SecantClient.NodeStatem`, `:rest_for_one`.
   """
 
-  alias SecantClient.{NodeStatem, NodeTable, TcpConnection}
+  alias SecantClient.{NodeStatem, NodeSupervisor, NodeTable, TcpConnection}
   use Supervisor
 
   def start_link(opts) do
@@ -16,6 +16,9 @@ defmodule SecantClient.NodeServices do
   end
 
   def stop(node_id) do
+    # stopped on purpose: not to be started again after a restart
+    NodeSupervisor.forget(node_id)
+
     case Registry.lookup(SecantClient.Registry.NodeServices, node_id) do
       [{supervisor_pid, _}] ->
         Supervisor.stop(supervisor_pid, :normal)
