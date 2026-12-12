@@ -94,7 +94,10 @@ defmodule SecantClient.TcpConnection do
       # The node's table and topics, resolved once for all lines
       parser: Parser.context({opts[:host], opts[:port]}),
       send_timeout: opts[:send_timeout] || @send_timeout,
-      reconnect_backoff: opts[:reconnect_backoff] || 500
+      reconnect_backoff: opts[:reconnect_backoff] || 500,
+      # Failed attempts since the last connection: only the first is logged
+      # above debug, a node that is down would log every reconnect_backoff
+      connect_failures: 0
     }
 
     {:ok, @initial_state, state, {:next_event, :internal, :connect}}
@@ -124,12 +127,15 @@ defmodule SecantClient.TcpConnection do
         :inet.setopts(socket, [{:raw, 6, 6, <<3::native-32>>}])
 
         notify_statem(state.node_id, :socket_connected)
-        Logger.info("Connected to #{state.host}:#{state.port}")
-        {:next_state, :connected, %{state | socket: socket, buffer: ""}}
+        log_connected(state)
+
+        {:next_state, :connected, %{state | socket: socket, buffer: "", connect_failures: 0}}
 
       {:error, reason} ->
-        Logger.error("Failed to connect to #{state.host}:#{state.port}: #{inspect(reason)}")
-        {:keep_state_and_data, {{:timeout, :reconnect}, state.reconnect_backoff, nil}}
+        log_connect_failed(state, reason)
+
+        {:keep_state, %{state | connect_failures: state.connect_failures + 1},
+         {{:timeout, :reconnect}, state.reconnect_backoff, nil}}
     end
   end
 
@@ -205,6 +211,27 @@ defmodule SecantClient.TcpConnection do
     if state.socket, do: :gen_tcp.close(state.socket)
     notify_statem(state.node_id, :socket_disconnected)
     {:stop_and_reply, :normal, {:reply, from, :ok}}
+  end
+
+  defp log_connected(%{connect_failures: 0} = state) do
+    Logger.info("Connected to #{state.host}:#{state.port}")
+  end
+
+  defp log_connected(state) do
+    Logger.info(
+      "Connected to #{state.host}:#{state.port} after #{state.connect_failures} failed attempt(s)"
+    )
+  end
+
+  defp log_connect_failed(%{connect_failures: 0} = state, reason) do
+    Logger.warning(
+      "Failed to connect to #{state.host}:#{state.port}: #{inspect(reason)}, " <>
+        "retrying every #{state.reconnect_backoff} ms"
+    )
+  end
+
+  defp log_connect_failed(state, reason) do
+    Logger.debug("Failed to connect to #{state.host}:#{state.port}: #{inspect(reason)}")
   end
 
   defp close(state) do

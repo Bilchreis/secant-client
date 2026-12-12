@@ -220,3 +220,43 @@ defmodule SecantClient.TcpConnectionSocketTest do
     end
   end
 end
+
+defmodule SecantClient.TcpConnectionUnreachableTest do
+  alias SecantClient.TcpConnection
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureLog
+
+  test "a node that is down is reported once, not on every reconnect attempt" do
+    # A port nobody listens on: every connect is refused
+    {:ok, listen} = :gen_tcp.listen(0, [])
+    {:ok, port} = :inet.port(listen)
+    :gen_tcp.close(listen)
+
+    log =
+      capture_log([level: :warning], fn ->
+        pid =
+          start_supervised!(
+            {TcpConnection, [host: ~c"localhost", port: port, reconnect_backoff: 5]}
+          )
+
+        wait_until(fn -> elem(:sys.get_state(pid), 1).connect_failures >= 5 end)
+      end)
+
+    assert length(String.split(log, "Failed to connect")) == 2
+  end
+
+  defp wait_until(fun, attempts \\ 200) do
+    cond do
+      fun.() ->
+        :ok
+
+      attempts == 0 ->
+        flunk("condition not met")
+
+      true ->
+        Process.sleep(10)
+        wait_until(fun, attempts - 1)
+    end
+  end
+end

@@ -141,7 +141,7 @@ defmodule SecantClient.NodeStatem do
       unsure: MapSet.new()
     }
 
-    Logger.info("Starting SEC Node State Machine for: #{opts[:host]}:#{opts[:port]}")
+    Logger.debug("Starting SEC Node State Machine for: #{opts[:host]}:#{opts[:port]}")
 
     # After a restart, pick up the identity the previous instance stored, so an
     # unchanged description keeps its uuid. The table is owned by
@@ -266,17 +266,17 @@ defmodule SecantClient.NodeStatem do
       ) do
     case send_idn_message(node_id) do
       {:ok, idn} ->
-        Logger.info("IDN handshake successful: #{idn.version}")
+        Logger.debug("IDN handshake with #{state.pubsub_topic} successful: #{idn.version}")
         state = %{state | idn: idn}
-
-        Logger.info("Initial Describe Message sent")
 
         case send_describe_message(node_id) do
           {:ok, _specifier, parsed_description, raw_description} ->
             case same_description?(state, parsed_description) do
               # Nothing changed, probably just a prior network disconnect
               true ->
-                Logger.info("Descriptive data constant --> connected & initialized")
+                Logger.info(
+                  "#{state.pubsub_topic} initialized (SECoP #{idn.version}), description unchanged"
+                )
 
                 updated_state =
                   keep_description(
@@ -296,7 +296,7 @@ defmodule SecantClient.NodeStatem do
               # Description changed update uuid, equipment_id and description
               false ->
                 Logger.info(
-                  "Descriptive data changed issuing new uuid --> connected & initialized"
+                  "#{state.pubsub_topic} initialized (SECoP #{idn.version}), new description"
                 )
 
                 updated_state_descr =
@@ -358,7 +358,7 @@ defmodule SecantClient.NodeStatem do
   # matched to the request by its key (see handle_reply/3), so the statem
   # keeps handling other events while it waits.
   def handle_event({:call, from}, request, :initialized, state) when request != :get_state do
-    Logger.info("#{inspect(request)} sent to #{state.pubsub_topic}")
+    Logger.debug("#{inspect(request)} sent to #{state.pubsub_topic}")
 
     case send_request(state, request, from) do
       {:ok, state, action} -> {:keep_state, state, action}
@@ -445,12 +445,12 @@ defmodule SecantClient.NodeStatem do
       case same_description?(state, parsed_description) do
         # Nothing changed, probably just a network disconnect
         true ->
-          Logger.info("Descriptive data constant")
+          Logger.debug("Description of #{state.pubsub_topic} unchanged")
           state
 
         # Description changed update uuid, equipment_id and description
         false ->
-          Logger.info("Descriptive data changed issuing new uuid")
+          Logger.info("Description of #{state.pubsub_topic} changed, issuing a new uuid")
           apply_description_change(state, parsed_description, raw_description)
       end
 
@@ -503,7 +503,7 @@ defmodule SecantClient.NodeStatem do
   def handle_event(:info, message, :could_not_initialize, state)
       when message == :socket_connected or
              (is_tuple(message) and elem(message, 0) in [:identification, :describe]) do
-    Logger.info(
+    Logger.warning(
       "Retrying handshake for #{state.pubsub_topic} after #{inspect(message, limit: 3)}"
     )
 
@@ -609,7 +609,7 @@ defmodule SecantClient.NodeStatem do
 
     receive do
       {:describe, specifier, parsed_description, raw_description} ->
-        Logger.info("Description received")
+        Logger.debug("Description received")
         {:ok, specifier, parsed_description, raw_description}
 
       {:error_describe, specifier, error_class, error_text, error_dict} ->
