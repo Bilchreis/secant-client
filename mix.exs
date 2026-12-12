@@ -3,7 +3,7 @@ defmodule SecantClient.MixProject do
 
   # Bumping this is the release: once it lands on main, the release workflow
   # publishes to hex.pm and creates the v<version> tag and GitHub release.
-  @version "0.5.2"
+  @version "0.5.3"
   @source_url "https://github.com/Bilchreis/secant-client"
 
   def project do
