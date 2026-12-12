@@ -43,11 +43,11 @@ defmodule SecantClient.NodeDiscover do
   @impl true
   def init(socketstruct) do
     # Open a UDP socket
-    Logger.info("Opening discovery port")
+    Logger.debug("Opening discovery port")
     {:ok, socket} = :gen_udp.open(0, [{:broadcast, true}, {:ip, {0, 0, 0, 0}}, {:active, true}])
 
     # Send the message to the broadcast address and port
-    Logger.info("Initial Scan...")
+    Logger.debug("Initial Scan...")
     :gen_udp.send(socket, @broadcast_address, @port, @message)
     schedule_scan()
 
@@ -60,7 +60,7 @@ defmodule SecantClient.NodeDiscover do
     # answer instead of crashing.
     case Jason.decode(message) do
       {:ok, %{"SECoP" => "node", "port" => node_port}} when node_port in 1..65_535 ->
-        Logger.info("Node Discovered at #{:inet.ntoa(ip)}:#{node_port}")
+        Logger.debug("Node Discovered at #{:inet.ntoa(ip)}:#{node_port}")
         socketstruct.callback.(ip, port, message)
 
       _ ->
@@ -72,7 +72,7 @@ defmodule SecantClient.NodeDiscover do
 
   @impl true
   def handle_info(:work, socketstruct) do
-    Logger.info("Scheduled Node scan...")
+    Logger.debug("Scheduled Node scan...")
     # Do the desired work here
     send_discover(socketstruct)
 
