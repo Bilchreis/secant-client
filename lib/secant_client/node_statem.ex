@@ -19,6 +19,11 @@ defmodule SecantClient.NodeStatem do
   request.
 
   State changes are published on `:secant_client_pubsub`.
+
+  `disconnected_at` in the state is when the connection to the node was lost
+  (a UTC `DateTime`). It is kept until the node is initialized again, so
+  attempts that connect but fail the handshake do not move it. A
+  `:disconnected` node without it was never connected.
   """
 
   alias SecantClient.{IDN, NodeServices, NodeTable, TcpConnection}
@@ -129,6 +134,8 @@ defmodule SecantClient.NodeStatem do
       uuid: generate_uuid(),
       error: false,
       state: :disconnected,
+      # When the connection was lost, nil if it was not. See mark_disconnected/1.
+      disconnected_at: nil,
       manual: opts[:manual] || false,
       last_seen_update_ts: nil,
       idn: nil,
@@ -170,7 +177,13 @@ defmodule SecantClient.NodeStatem do
           NodeServices.stop(node_id)
           {:stop, :normal}
         else
-          updated_state = %{state | state: :disconnected}
+          # A description means the node was connected before this process
+          # was restarted.
+          updated_state =
+            if state.description_hash,
+              do: mark_disconnected(state),
+              else: %{state | state: :disconnected}
+
           publish_statechange(updated_state, state.pubsub_topic)
 
           {:next_state, :disconnected, updated_state,
@@ -204,14 +217,14 @@ defmodule SecantClient.NodeStatem do
 
   def handle_event(:info, :socket_disconnected, :initialized, state) do
     {updated_state, actions} =
-      fail_pending(%{state | state: :disconnected}, {:error, :disconnected})
+      fail_pending(mark_disconnected(state), {:error, :disconnected})
 
     publish_statechange(updated_state, state.pubsub_topic)
     {:next_state, :disconnected, updated_state, [{:next_event, :internal, :connect} | actions]}
   end
 
   def handle_event(:info, :socket_disconnected, :connected, state) do
-    updated_state = %{state | state: :disconnected}
+    updated_state = mark_disconnected(state)
     publish_statechange(updated_state, state.pubsub_topic)
     {:next_state, :disconnected, updated_state, {:next_event, :internal, :connect}}
   end
@@ -280,7 +293,7 @@ defmodule SecantClient.NodeStatem do
 
                 updated_state =
                   keep_description(
-                    %{state | state: :initialized},
+                    %{state | state: :initialized, disconnected_at: nil},
                     parsed_description,
                     raw_description
                   )
@@ -301,7 +314,7 @@ defmodule SecantClient.NodeStatem do
 
                 updated_state_descr =
                   apply_description_change(
-                    %{state | state: :initialized},
+                    %{state | state: :initialized, disconnected_at: nil},
                     parsed_description,
                     raw_description
                   )
@@ -493,7 +506,7 @@ defmodule SecantClient.NodeStatem do
   # The socket can also drop before the handshake has finished. Retry the
   # connection instead of staying in :could_not_initialize.
   def handle_event(:info, :socket_disconnected, :could_not_initialize, state) do
-    updated_state = %{state | state: :disconnected}
+    updated_state = mark_disconnected(state)
     publish_statechange(updated_state, state.pubsub_topic)
     {:next_state, :disconnected, updated_state, {:next_event, :internal, :connect}}
   end
@@ -507,7 +520,7 @@ defmodule SecantClient.NodeStatem do
       "Retrying handshake for #{state.pubsub_topic} after #{inspect(message, limit: 3)}"
     )
 
-    updated_state = %{state | state: :disconnected}
+    updated_state = mark_disconnected(state)
     publish_statechange(updated_state, state.pubsub_topic)
     {:next_state, :disconnected, updated_state, {:next_event, :internal, :connect}}
   end
@@ -523,6 +536,15 @@ defmodule SecantClient.NodeStatem do
   def handle_event(:info, message, state_name, _state) do
     Logger.warning("Unexpected message in state #{state_name}: #{inspect(message, limit: 5)}")
     :keep_state_and_data
+  end
+
+  # The first loss since the node was last initialized counts.
+  defp mark_disconnected(state) do
+    %{
+      state
+      | state: :disconnected,
+        disconnected_at: state.disconnected_at || DateTime.utc_now()
+    }
   end
 
   # Store a changed description under a new uuid, drop values of modules and
