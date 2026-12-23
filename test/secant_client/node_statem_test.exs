@@ -162,6 +162,65 @@ defmodule SecantClient.NodeStatemTest do
   end
 
   # ---------------------------------------------------------------------------
+  # disconnected_at
+  # ---------------------------------------------------------------------------
+
+  describe "disconnected_at" do
+    test "is nil for a node that was never connected", ctx do
+      start_statem(ctx)
+      assert wait_for_state(ctx.node_id, :disconnected, 500) == :ok
+      assert get_state_data(ctx.node_id).disconnected_at == nil
+    end
+
+    test "is set and published when the connection is lost, cleared when it is back", ctx do
+      drive_to_initialized(ctx)
+      assert get_state_data(ctx.node_id).disconnected_at == nil
+
+      Phoenix.PubSub.subscribe(:secant_client_pubsub, "state_change")
+      topic = "#{ctx.host}:#{ctx.port}"
+      stub(MockTcpConnection, :connected?, fn _id -> false end)
+      before = DateTime.utc_now()
+      inject(ctx.node_id, :socket_disconnected)
+
+      assert_receive {:state_change, ^topic, %{state: :disconnected, disconnected_at: at}}
+      assert DateTime.compare(at, before) != :lt
+      assert DateTime.compare(at, DateTime.utc_now()) != :gt
+      assert get_state_data(ctx.node_id).disconnected_at == at
+
+      inject(ctx.node_id, :socket_connected)
+      assert_receive {:state_change, ^topic, %{state: :initialized, disconnected_at: nil}}
+    end
+
+    test "is kept while reconnects fail the handshake", ctx do
+      drive_to_initialized(ctx)
+      stub(MockTcpConnection, :connected?, fn _id -> false end)
+      inject(ctx.node_id, :socket_disconnected)
+      assert wait_for_state(ctx.node_id, :disconnected) == :ok
+      at = get_state_data(ctx.node_id).disconnected_at
+      assert %DateTime{} = at
+
+      # something accepts the connection, but does not answer
+      stub(MockTcpConnection, :send_message, fn _id, _msg -> :ok end)
+      inject(ctx.node_id, :socket_connected)
+      assert wait_for_state(ctx.node_id, :could_not_initialize, 2_000) == :ok
+      inject(ctx.node_id, :socket_disconnected)
+      assert wait_for_state(ctx.node_id, :disconnected) == :ok
+
+      assert get_state_data(ctx.node_id).disconnected_at == at
+    end
+
+    test "is set when the state machine restarts without a connection", ctx do
+      drive_to_initialized(ctx)
+      stop_supervised!({ctx.host, ctx.port})
+      stub(MockTcpConnection, :connected?, fn _id -> false end)
+      start_statem(ctx)
+
+      assert wait_for_state(ctx.node_id, :disconnected) == :ok
+      assert %DateTime{} = get_state_data(ctx.node_id).disconnected_at
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # Commands while not initialized
   # ---------------------------------------------------------------------------
 
