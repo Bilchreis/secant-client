@@ -42,6 +42,13 @@ defmodule SecantClient.NodeTable do
     end
   end
 
+  @doc false
+  # Makes start/1 create a new table instead of returning the present one.
+  def disown(node_id) do
+    :ets.delete(@lookup_table, node_id)
+    :ok
+  end
+
   def insert(node_id, key, value), do: insert(node_id, [{key, value}])
 
   # Insert several {key, value} entries with one table lookup.

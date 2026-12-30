@@ -98,7 +98,7 @@ defmodule SecantClient.NodeStatemTest do
            }}
         )
 
-      "describe .\n" ->
+      "describe\n" ->
         send(self(), {:describe, ".", minimal_description(), %{}})
 
       "activate\n" ->
@@ -244,7 +244,7 @@ defmodule SecantClient.NodeStatemTest do
     test "describe/1 returns the current device description", ctx do
       drive_to_initialized(ctx)
 
-      expect(MockTcpConnection, :send_message, fn _id, ~c"describe .\n" ->
+      expect(MockTcpConnection, :send_message, fn _id, ~c"describe\n" ->
         send(self(), {:describe, ".", minimal_description(), %{}})
         :ok
       end)
@@ -670,7 +670,7 @@ defmodule SecantClient.NodeStatemTest do
               send(self(), {:pong, id, %{}})
             end
 
-          "describe .\n" ->
+          "describe\n" ->
             :counters.add(describe_count, 1, 1)
             send(self(), {:describe, ".", minimal_description(), %{}})
 
@@ -1023,7 +1023,7 @@ defmodule SecantClient.NodeStatemTest do
       new_description = description_with(%{T: module_with([:value])})
 
       stub(MockTcpConnection, :send_message, fn _id, cl ->
-        if to_string(cl) == "describe .\n",
+        if to_string(cl) == "describe\n",
           do: send(self(), {:describe, ".", new_description, %{}}),
           else: auto_respond(cl)
 

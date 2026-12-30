@@ -15,20 +15,27 @@ defmodule SecantClient.NodeServices do
     )
   end
 
-  def stop(node_id) do
-    # stopped on purpose: not to be started again after a restart
-    NodeSupervisor.forget(node_id)
+  @doc false
+  # Like start_link/1, but only as long as NodeSupervisor remembers the node
+  # with this `ref`. It starts its nodes this way, so one that was stopped in
+  # the meantime is not started again, also if it was then started anew.
+  def start_remembered(opts, ref) do
+    node_id = {opts[:host], opts[:port]}
 
-    case Registry.lookup(SecantClient.Registry.NodeServices, node_id) do
-      [{supervisor_pid, _}] ->
-        Supervisor.stop(supervisor_pid, :normal)
-
-      [] ->
-        {:error, :not_found}
-    end
+    Supervisor.start_link(__MODULE__, {:remembered, opts, ref},
+      name: {:via, Registry, {SecantClient.Registry.NodeServices, node_id}}
+    )
   end
 
+  def stop(node_id), do: NodeSupervisor.stop_child(node_id)
+
+  # Here the node's name is registered already: stop/1 either finds this
+  # process, or has forgotten the node before this check.
   @impl true
+  def init({:remembered, opts, ref}) do
+    if NodeSupervisor.remembered?({opts[:host], opts[:port]}, ref), do: init(opts), else: :ignore
+  end
+
   def init(opts) do
     node_id = {opts[:host], opts[:port]}
 

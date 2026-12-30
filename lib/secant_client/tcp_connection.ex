@@ -1,6 +1,7 @@
 defmodule SecantClient.TcpConnection do
   @moduledoc """
-  Owns the TCP socket of one SEC node and reconnects when it drops.
+  Owns the TCP socket of one SEC node and reconnects when it drops: at once,
+  or after `reconnect_backoff` if the connection lasted less than that.
 
   Received data is split into lines here and each line is handed to
   `SecantClient.Parser` in arrival order. The socket runs in `{:active, :once}`
@@ -97,7 +98,9 @@ defmodule SecantClient.TcpConnection do
       reconnect_backoff: opts[:reconnect_backoff] || 500,
       # Failed attempts since the last connection: only the first is logged
       # above debug, a node that is down would log every reconnect_backoff
-      connect_failures: 0
+      connect_failures: 0,
+      # When the current connection was made, in monotonic ms
+      connected_at: nil
     }
 
     {:ok, @initial_state, state, {:next_event, :internal, :connect}}
@@ -129,7 +132,14 @@ defmodule SecantClient.TcpConnection do
         notify_statem(state.node_id, :socket_connected)
         log_connected(state)
 
-        {:next_state, :connected, %{state | socket: socket, buffer: "", connect_failures: 0}}
+        {:next_state, :connected,
+         %{
+           state
+           | socket: socket,
+             buffer: "",
+             connect_failures: 0,
+             connected_at: System.monotonic_time(:millisecond)
+         }}
 
       {:error, reason} ->
         log_connect_failed(state, reason)
@@ -238,8 +248,15 @@ defmodule SecantClient.TcpConnection do
     :gen_tcp.close(state.socket)
     notify_statem(state.node_id, :socket_disconnected)
 
-    {:next_state, :disconnected, %{state | socket: nil, buffer: ""},
-     {:next_event, :internal, :connect}}
+    {:next_state, :disconnected, %{state | socket: nil, buffer: ""}, reconnect(state)}
+  end
+
+  # Something that accepts connections and closes them, such as a port forward
+  # to a node that is down, would otherwise be connected to without a pause.
+  defp reconnect(state) do
+    if System.monotonic_time(:millisecond) - state.connected_at < state.reconnect_backoff,
+      do: {{:timeout, :reconnect}, state.reconnect_backoff, nil},
+      else: {:next_event, :internal, :connect}
   end
 
   defp notify_statem(node_id, message) do

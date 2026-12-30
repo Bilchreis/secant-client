@@ -23,10 +23,21 @@ defmodule SecantClient.NodeStatem do
   `disconnected_at` in the state is when the connection to the node was lost
   (a UTC `DateTime`). It is kept until the node is initialized again, so
   attempts that connect but fail the handshake do not move it. A
-  `:disconnected` node without it was never connected.
+  `:disconnected` node without it was never connected. A node started with a
+  session (see `SecantClient.NodeSupervisor.start_child/1`) was connected
+  before, but the time is not known: if it is off, it gets the time of its
+  start.
+
+  A node that answers `describe` with an error, or `*IDN?` or `describe` not
+  at all, is `:could_not_initialize`. The handshake is repeated on the open
+  connection until it succeeds, first after 5 s, then after twice as long each
+  time, up to 60 s (`:handshake_retry_delay` and `:handshake_retry_max` in the
+  compile-time config, in ms). The state does not change meanwhile. `handshake_error` in
+  the state is the last error, as `%{class: class, text: text}`. It is `nil` if
+  there was no answer, and once the node is initialized.
   """
 
-  alias SecantClient.{IDN, NodeServices, NodeTable, TcpConnection}
+  alias SecantClient.{IDN, NodeServices, NodeSupervisor, NodeTable, TcpConnection}
   require Logger
 
   @behaviour :gen_statem
@@ -37,6 +48,9 @@ defmodule SecantClient.NodeStatem do
   @reconnect_timeout Application.compile_env(:secant_client, :reconnect_timeout, 5_000)
   @call_timeout Application.compile_env(:secant_client, :call_timeout, 5_000)
   @handshake_timeout Application.compile_env(:secant_client, :handshake_timeout, 15_000)
+  # Pause before a failed handshake is repeated. It doubles with every failure.
+  @handshake_retry_delay Application.compile_env(:secant_client, :handshake_retry_delay, 5_000)
+  @handshake_retry_max Application.compile_env(:secant_client, :handshake_retry_max, 60_000)
   # How long a timed-out request still takes its late answer
   @stale_reply_ttl Application.compile_env(:secant_client, :stale_reply_ttl, @call_timeout)
 
@@ -139,6 +153,13 @@ defmodule SecantClient.NodeStatem do
       manual: opts[:manual] || false,
       last_seen_update_ts: nil,
       idn: nil,
+      # What the node answered to a failed handshake. See the moduledoc.
+      handshake_error: nil,
+      # Why the last handshake failed: {class, text}, :no_idn or
+      # :no_description. Tells whether a failure is new.
+      handshake_failure: nil,
+      # The pause after the next failure
+      handshake_delay: @handshake_retry_delay,
       # Requests waiting for the node's answer: key => [{timer_ref, from}],
       # oldest first. See send_request/4.
       pending: %{},
@@ -152,7 +173,8 @@ defmodule SecantClient.NodeStatem do
 
     # After a restart, pick up the identity the previous instance stored, so an
     # unchanged description keeps its uuid. The table is owned by
-    # NodeTable.Owner and survives a crash of this process.
+    # NodeTable.Owner and survives a crash of this process. After a restart of
+    # the Owner, it holds the session NodeSupervisor remembers.
     state = restore_identity(state)
 
     # No need to manually start TCP connection - supervisor handles it
@@ -163,7 +185,8 @@ defmodule SecantClient.NodeStatem do
   def handle_event(:internal, :connect, :connecting, %{node_id: node_id, manual: manual} = state) do
     case @tcp_module.connected?(node_id) do
       true ->
-        updated_state = %{state | state: :connected}
+        drop_socket_messages()
+        updated_state = mark_connected(state)
         publish_new_node(state, state.pubsub_topic)
         {:next_state, :connected, updated_state, {:next_event, :internal, :handshake}}
 
@@ -195,7 +218,8 @@ defmodule SecantClient.NodeStatem do
   def handle_event(:internal, :connect, :disconnected, %{node_id: node_id} = state) do
     case @tcp_module.connected?(node_id) do
       true ->
-        updated_state = %{state | state: :connected}
+        drop_socket_messages()
+        updated_state = mark_connected(state)
         publish_statechange(updated_state, state.pubsub_topic)
         {:next_state, :connected, updated_state, {:next_event, :internal, :handshake}}
 
@@ -230,7 +254,7 @@ defmodule SecantClient.NodeStatem do
   end
 
   def handle_event(:info, :socket_connected, :disconnected, state) do
-    updated_state = %{state | state: :connected}
+    updated_state = mark_connected(state)
     publish_statechange(updated_state, state.pubsub_topic)
     {:next_state, :connected, updated_state, {:next_event, :internal, :handshake}}
   end
@@ -274,13 +298,14 @@ defmodule SecantClient.NodeStatem do
   def handle_event(
         :internal,
         :handshake,
-        :connected,
-        %{node_id: node_id} = state
-      ) do
+        state_name,
+        %{node_id: node_id} = previous_state
+      )
+      when state_name in [:connected, :could_not_initialize] do
     case send_idn_message(node_id) do
       {:ok, idn} ->
+        state = %{previous_state | idn: idn}
         Logger.debug("IDN handshake with #{state.pubsub_topic} successful: #{idn.version}")
-        state = %{state | idn: idn}
 
         case send_describe_message(node_id) do
           {:ok, _specifier, parsed_description, raw_description} ->
@@ -293,7 +318,7 @@ defmodule SecantClient.NodeStatem do
 
                 updated_state =
                   keep_description(
-                    %{state | state: :initialized, disconnected_at: nil},
+                    mark_initialized(state),
                     parsed_description,
                     raw_description
                   )
@@ -314,7 +339,7 @@ defmodule SecantClient.NodeStatem do
 
                 updated_state_descr =
                   apply_description_change(
-                    %{state | state: :initialized, disconnected_at: nil},
+                    mark_initialized(state),
                     parsed_description,
                     raw_description
                   )
@@ -328,25 +353,22 @@ defmodule SecantClient.NodeStatem do
                  ]}
             end
 
-          {:error, _} ->
-            Logger.warning(
-              "NO answer on describe message for #{elem(node_id, 0)}:#{elem(node_id, 1)}, going into ERROR state"
-            )
-
-            updated_state = %{state | state: :could_not_initialize}
-            publish_statechange(updated_state, state.pubsub_topic)
-            {:next_state, :could_not_initialize, updated_state}
+          {:error, failure} ->
+            handshake_failed(previous_state, state, failure)
         end
 
-      {:error, :timeout} ->
-        Logger.warning(
-          "IDN timed out for #{elem(node_id, 0)}:#{elem(node_id, 1)}, going into ERROR state"
-        )
-
-        updated_state = %{state | state: :could_not_initialize}
-        publish_statechange(updated_state, state.pubsub_topic)
-        {:next_state, :could_not_initialize, updated_state}
+      {:error, failure} ->
+        handshake_failed(previous_state, previous_state, failure)
     end
+  end
+
+  def handle_event({:timeout, :handshake}, nil, :could_not_initialize, _state) do
+    {:keep_state_and_data, {:next_event, :internal, :handshake}}
+  end
+
+  # The timer can outlive the connection it was started on.
+  def handle_event({:timeout, :handshake}, nil, _state_name, _state) do
+    :keep_state_and_data
   end
 
   def handle_event(:internal, :activate, :initialized, state) do
@@ -511,18 +533,43 @@ defmodule SecantClient.NodeStatem do
     {:next_state, :disconnected, updated_state, {:next_event, :internal, :connect}}
   end
 
-  # A handshake reply that arrives after the handshake timed out, or a fresh
-  # connection, means the node may answer now: run the handshake again.
-  def handle_event(:info, message, :could_not_initialize, state)
-      when message == :socket_connected or
-             (is_tuple(message) and elem(message, 0) in [:identification, :describe]) do
-    Logger.warning(
-      "Retrying handshake for #{state.pubsub_topic} after #{inspect(message, limit: 3)}"
-    )
+  # A fresh connection means the node may answer now.
+  def handle_event(:info, :socket_connected, :could_not_initialize, state) do
+    Logger.warning("Retrying handshake for #{state.pubsub_topic} on a new connection")
 
     updated_state = mark_disconnected(state)
     publish_statechange(updated_state, state.pubsub_topic)
     {:next_state, :disconnected, updated_state, {:next_event, :internal, :connect}}
+  end
+
+  # So does an answer that arrives after the handshake timed out waiting for
+  # it: run it again at once, on the same connection. After any other failure
+  # it is one answer too many. Retrying at once would then never end with a
+  # node that always sends more than one.
+  def handle_event(:info, message, :could_not_initialize, %{handshake_failure: failure} = state)
+      when is_tuple(message) and elem(message, 0) in [:identification, :describe] do
+    if {elem(message, 0), failure} in [
+         identification: :no_idn,
+         describe: :no_idn,
+         describe: :no_description
+       ] do
+      Logger.debug("Late #{elem(message, 0)} of #{state.pubsub_topic}, retrying the handshake")
+      {:keep_state_and_data, {:next_event, :internal, :handshake}}
+    else
+      :keep_state_and_data
+    end
+  end
+
+  # A late error says why the handshake failed. It is repeated as planned, or
+  # at once if the answer that was missing arrives after all.
+  def handle_event(
+        :info,
+        {:error_describe, _specifier, error_class, error_text, _error_dict},
+        :could_not_initialize,
+        state
+      ) do
+    updated_state = note_handshake_failure(state, state, {error_class, error_text})
+    {:keep_state, %{updated_state | handshake_failure: state.handshake_failure}}
   end
 
   # Already disconnected (or about to check the connection): nothing to do.
@@ -547,19 +594,108 @@ defmodule SecantClient.NodeStatem do
     }
   end
 
+  # The pause between handshakes starts over with a new connection.
+  defp mark_connected(state),
+    do: %{state | state: :connected, handshake_delay: @handshake_retry_delay}
+
+  # For when TcpConnection has just said that it is connected. What it reported
+  # before that is still waiting, and would repeat the handshake at once.
+  defp drop_socket_messages do
+    receive do
+      message when message in [:socket_connected, :socket_disconnected] ->
+        drop_socket_messages()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp mark_initialized(state) do
+    %{
+      state
+      | state: :initialized,
+        disconnected_at: nil,
+        handshake_error: nil,
+        handshake_failure: nil,
+        handshake_delay: @handshake_retry_delay
+    }
+  end
+
+  # The connection was lost, which says nothing about the node's answers.
+  # TcpConnection reports when it is back. The timer is for the case that it
+  # still takes itself for connected.
+  defp handshake_failed(_previous_state, state, :disconnected) do
+    updated_state = mark_disconnected(state)
+    publish_statechange(updated_state, state.pubsub_topic)
+    {:next_state, :disconnected, updated_state, {{:timeout, :reconnect}, @reconnect_timeout, nil}}
+  end
+
+  # Repeats the handshake after a pause. `previous_state` is the state before
+  # this attempt.
+  defp handshake_failed(previous_state, state, failure) do
+    state = note_handshake_failure(previous_state, state, failure)
+    next_delay = min(state.handshake_delay * 2, @handshake_retry_max)
+
+    {:next_state, :could_not_initialize, %{state | handshake_delay: next_delay},
+     {{:timeout, :handshake}, state.handshake_delay, nil}}
+  end
+
+  # The same failure as before is no news: it is not published again, and not
+  # logged as a warning.
+  defp note_handshake_failure(previous_state, state, failure) do
+    error = handshake_error(failure)
+
+    known? =
+      if error,
+        do: error == previous_state.handshake_error,
+        else: failure == previous_state.handshake_failure
+
+    Logger.log(
+      if(known?, do: :debug, else: :warning),
+      "Handshake with #{state.pubsub_topic} failed: #{describe_failure(failure)}. " <>
+        "It is repeated until the node answers."
+    )
+
+    updated_state = %{
+      state
+      | state: :could_not_initialize,
+        handshake_failure: failure,
+        handshake_error: error
+    }
+
+    shown = [:state, :idn, :handshake_error]
+
+    if Map.take(updated_state, shown) != Map.take(previous_state, shown),
+      do: publish_statechange(updated_state, state.pubsub_topic)
+
+    updated_state
+  end
+
+  defp handshake_error({class, text}), do: %{class: class, text: text}
+  defp handshake_error(_no_answer), do: nil
+
+  defp describe_failure(:no_idn), do: "no answer to *IDN?"
+  defp describe_failure(:no_description), do: "no answer to describe"
+
+  defp describe_failure({class, text}),
+    do: "error on describe, #{inspect(class)}: #{inspect(text)}"
+
   # Store a changed description under a new uuid, drop values of modules and
   # parameters that are no longer described, and announce the change.
   defp apply_description_change(state, parsed_description, raw_description) do
-    updated_state = %{
-      state
-      | description: parsed_description,
-        raw_description: raw_description,
-        description_hash: description_hash(parsed_description),
-        uuid: generate_uuid(),
-        equipment_id: parsed_description[:properties][:equipment_id]
-    }
+    updated_state =
+      %{state | description: parsed_description, raw_description: raw_description}
+      |> Map.merge(identity(generate_uuid(), parsed_description))
 
     NodeTable.prune(state.node_id, parsed_description)
+
+    # Before store_identity/1: if this process dies in between, the next one
+    # sees the change again and corrects both. The other way round, the ended
+    # session would stay remembered.
+    NodeSupervisor.remember_session(state.node_id, %{
+      uuid: updated_state.uuid,
+      raw_description: raw_description
+    })
+
     store_identity(updated_state)
     publish_descriptive_data_change(updated_state, state.pubsub_topic)
     updated_state
@@ -581,6 +717,17 @@ defmodule SecantClient.NodeStatem do
 
   @identity_fields [:uuid, :equipment_id, :description_hash]
 
+  @doc false
+  # What is stored of a session next to its description, as store_identity/1
+  # does. For NodeTable.Owner, which stores a session it was given.
+  def identity(uuid, parsed_description) do
+    %{
+      uuid: uuid,
+      equipment_id: parsed_description[:properties][:equipment_id],
+      description_hash: description_hash(parsed_description)
+    }
+  end
+
   # The description itself is not stored a second time: the node's table has
   # it already (Parser stores it), and only its hash is needed to tell
   # whether the next description is still the one this uuid stands for.
@@ -594,7 +741,9 @@ defmodule SecantClient.NodeStatem do
     case NodeTable.lookup(state.node_id, :statem_identity) do
       {:ok, identity} ->
         Logger.info("Restored identity #{identity.uuid} for #{state.pubsub_topic}")
-        state |> Map.merge(identity) |> restore_description()
+        # The node was described before, so it exists: with manual: true it
+        # would be given up if it is off right now.
+        %{state | manual: false} |> Map.merge(identity) |> restore_description()
 
       {:error, _} ->
         state
@@ -616,29 +765,53 @@ defmodule SecantClient.NodeStatem do
     end
   end
 
+  # Late answers to earlier attempts are dropped before each request. The node
+  # answers in order, so what it sent to an earlier describe is here before its
+  # answer to the *IDN? of this attempt.
   defp send_idn_message(node_id) do
-    @tcp_module.send_message(node_id, ~c"*IDN?\n")
+    drop_answers(:identification)
 
-    receive do
-      {:identification, %IDN{} = idn} -> {:ok, idn}
-    after
-      @handshake_timeout -> {:error, :timeout}
+    with :ok <- send_handshake_message(node_id, ~c"*IDN?\n") do
+      receive do
+        {:identification, %IDN{} = idn} -> {:ok, idn}
+        :socket_disconnected -> {:error, :disconnected}
+      after
+        @handshake_timeout -> {:error, :no_idn}
+      end
     end
   end
 
   defp send_describe_message(node_id) do
-    @tcp_module.send_message(node_id, ~c"describe .\n")
+    drop_answers(:describe)
+    drop_answers(:error_describe)
 
+    with :ok <- send_handshake_message(node_id, ~c"describe\n") do
+      receive do
+        {:describe, specifier, parsed_description, raw_description} ->
+          Logger.debug("Description received")
+          {:ok, specifier, parsed_description, raw_description}
+
+        {:error_describe, _specifier, error_class, error_text, _error_dict} ->
+          {:error, {error_class, error_text}}
+
+        :socket_disconnected ->
+          {:error, :disconnected}
+      after
+        @handshake_timeout -> {:error, :no_description}
+      end
+    end
+  end
+
+  defp send_handshake_message(node_id, message) do
+    with {:error, _reason} <- @tcp_module.send_message(node_id, message),
+         do: {:error, :disconnected}
+  end
+
+  defp drop_answers(kind) do
     receive do
-      {:describe, specifier, parsed_description, raw_description} ->
-        Logger.debug("Description received")
-        {:ok, specifier, parsed_description, raw_description}
-
-      {:error_describe, specifier, error_class, error_text, error_dict} ->
-        Logger.error("Error on describe request: #{inspect(error_text)}")
-        {:error, {specifier, error_class, error_text, error_dict}}
+      message when is_tuple(message) and elem(message, 0) == kind -> drop_answers(kind)
     after
-      @handshake_timeout -> {:error, :timeout}
+      0 -> :ok
     end
   end
 
@@ -669,7 +842,7 @@ defmodule SecantClient.NodeStatem do
 
   defp request_spec(:activate), do: {:activate, "activate\n", @handshake_timeout}
   defp request_spec(:deactivate), do: {:deactivate, "deactivate\n", @call_timeout}
-  defp request_spec(:describe), do: {:describe, "describe .\n", @handshake_timeout}
+  defp request_spec(:describe), do: {:describe, "describe\n", @handshake_timeout}
 
   defp error_key(request, specifier) when request in [:change, :read, :do] do
     case String.split(specifier, ":", parts: 2) do

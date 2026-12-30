@@ -12,6 +12,14 @@ defmodule SecantClient.Supervisor do
   The nodes themselves outlast such a restart: `SecantClient.NodeSupervisor`
   remembers what it was asked to start in a table owned by this supervisor,
   and starts those nodes again whenever it was restarted.
+
+  ## Options
+
+    * `:name` - the name of the supervisor, by default this module
+    * `:discover` - `false` starts no `SecantClient.NodeDiscover`, for a host
+      application that starts it itself. Default `true`. With
+      `config :secant_client, start_node_discover: false` it is never started,
+      whatever this option says.
   """
 
   alias SecantClient.{NodeDiscover, NodeSupervisor, NodeTable}
@@ -22,7 +30,7 @@ defmodule SecantClient.Supervisor do
   end
 
   @impl true
-  def init(_opts) do
+  def init(opts) do
     :ok = NodeTable.init_lookup_table()
     :ok = NodeSupervisor.init_nodes_table()
 
@@ -42,7 +50,8 @@ defmodule SecantClient.Supervisor do
     ]
 
     children =
-      if Application.get_env(:secant_client, :start_node_discover, true) do
+      if Keyword.get(opts, :discover, true) and
+           Application.get_env(:secant_client, :start_node_discover, true) do
         base_children ++ [{NodeDiscover, &NodeSupervisor.start_child_from_discovery/3}]
       else
         base_children
