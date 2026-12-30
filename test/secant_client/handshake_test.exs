@@ -137,12 +137,78 @@ defmodule SecantClient.HandshakeTest do
     assert second >= 100
   end
 
-  test "the request is describe, without a dot", ctx do
-    {:ok, _} = start_node(ctx.node_id)
-    await_state(ctx.topic, :initialized)
+  # The next failure is followed by a pause that no test waits for, so a
+  # handshake after it was repeated at once.
+  defp pause_long_after_next_failure(ctx) do
+    :sys.replace_state(statem(ctx.node_id), fn {name, state} ->
+      {name, %{state | handshake_delay: 60_000}}
+    end)
+  end
+
+  test "an answer that comes late repeats the handshake at once", ctx do
+    FakeNode.answer(ctx.node, "describe", nil)
+    start_with_session(ctx)
+    await_state(ctx.topic, :could_not_initialize)
+    pause_long_after_next_failure(ctx)
+    for _ <- 1..2, do: await_request("describe")
+    # answers when the second attempt has failed as well
+    assert current_state(ctx.node_id).state == :could_not_initialize
+
+    FakeNode.describe(ctx.node, description("first"))
+    FakeNode.say(ctx.node, "describing . " <> description("first"))
+    assert await_state(ctx.topic, :initialized).uuid == @uuid
+  end
+
+  test "a node that sends an error and a description is not asked again at once", ctx do
+    both = @error <> "\ndescribing . " <> description("first")
+    FakeNode.answer(ctx.node, "describe", both)
+    start_with_session(ctx)
+
+    assert [first, second] = pauses(request_times(1, 3))
+    assert first >= 50
+    assert second >= 100
+  end
+
+  test "an answer to an earlier describe does not end a later handshake", ctx do
+    FakeNode.answer(ctx.node, "describe", nil)
+    start_with_session(ctx)
+    await_state(ctx.topic, :could_not_initialize)
+    await_request("*IDN?")
+
+    FakeNode.answer(ctx.node, "*IDN?", nil)
+    await_request("*IDN?")
+    # while the second attempt waits for the *IDN? answer
+    FakeNode.say(ctx.node, @error)
+    FakeNode.describe(ctx.node, description("first"))
+    FakeNode.say(ctx.node, "ISSE,SECoP,,v1.0")
+
+    topic = ctx.topic
+    assert_receive {:state_change, ^topic, published}, 3_000
+    assert %{state: :initialized, uuid: @uuid} = published
+  end
+
+  test "a connection lost during the handshake is no missing answer", ctx do
+    FakeNode.answer(ctx.node, "describe", @error)
+    start_with_session(ctx)
+    assert await_state(ctx.topic, :could_not_initialize).handshake_error == @kept
     await_request("describe")
 
-    assert {:describing, _} = NodeStatem.describe(ctx.node_id)
+    FakeNode.answer(ctx.node, "describe", nil)
+    flush_requests()
     await_request("describe")
+    FakeNode.close_connection(ctx.node)
+
+    # known at once, and the error stays the last one
+    topic = ctx.topic
+    assert_receive {:state_change, ^topic, published}, 400
+    assert %{state: :disconnected, handshake_error: @kept} = published
+  end
+
+  defp flush_requests do
+    receive do
+      {:request, _, _, _} -> flush_requests()
+    after
+      0 -> :ok
+    end
   end
 end

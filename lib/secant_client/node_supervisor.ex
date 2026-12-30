@@ -58,7 +58,8 @@ defmodule SecantClient.NodeSupervisor do
 
   @doc false
   # Called by SecantClient.Supervisor, which owns the table. Its rows are
-  # {node_id, opts, session}. The session is nil until there is one.
+  # {node_id, opts, session, ref}. The session is nil until there is one. The
+  # ref is a new one each time a node is added, see NodeServices.
   def init_nodes_table do
     :ets.new(@nodes, [:set, :public, :named_table])
     :ok
@@ -70,18 +71,20 @@ defmodule SecantClient.NodeSupervisor do
   @doc """
   The ids `{host, port}` of the nodes that were started and not stopped again.
   After a restart of this supervisor they can be missing among the running
-  nodes for a moment.
+  nodes for a moment. A node whose processes crashed too often stays missing
+  until the next such restart, or until it is started or stopped.
   """
-  def remembered, do: :ets.select(@nodes, [{{:"$1", :_, :_}, [], [:"$1"]}])
+  def remembered, do: :ets.select(@nodes, [{{:"$1", :_, :_, :_}, [], [:"$1"]}])
 
   @doc false
-  def remembered?(node_id), do: :ets.member(@nodes, node_id)
+  def remembered?(node_id, ref),
+    do: match?([{_node_id, _opts, _session, ^ref}], :ets.lookup(@nodes, node_id))
 
   @doc false
   # The session the node had last, nil if it has none.
   def session(node_id) do
     case :ets.lookup(@nodes, node_id) do
-      [{_node_id, _opts, session}] -> session
+      [{_node_id, _opts, session, _ref}] -> session
       [] -> nil
     end
   end
@@ -94,13 +97,30 @@ defmodule SecantClient.NodeSupervisor do
   end
 
   @doc false
-  # The node is stopped on purpose: do not start it again. Returns the
-  # NodeServices process to stop, nil if none is running.
+  # The node is stopped on purpose: do not start it again.
   def forget(node_id) do
+    :ets.delete(@nodes, node_id)
+    :ok
+  end
+
+  @doc false
+  # See NodeServices.stop/1.
+  def stop_child(node_id) do
     locked(node_id, fn ->
-      :ets.delete(@nodes, node_id)
-      running(node_id)
+      forget(node_id)
+
+      case running(node_id) do
+        nil -> {:error, :not_found}
+        pid -> stop_services(pid)
+      end
     end)
+  end
+
+  defp stop_services(pid) do
+    Supervisor.stop(pid, :normal)
+  catch
+    # it ended by itself at the same time
+    :exit, {reason, _call} when reason in [:noproc, :shutdown] -> :ok
   end
 
   # The node is remembered before it is started, as NodeTable.Owner takes the
@@ -121,7 +141,7 @@ defmodule SecantClient.NodeSupervisor do
     undo = remember(node_id, opts, session)
 
     try do
-      start_services(opts)
+      start_services(node_id, opts)
     catch
       :exit, reason ->
         undo.()
@@ -140,7 +160,7 @@ defmodule SecantClient.NodeSupervisor do
   # Returns what to do if the start fails.
   defp remember(node_id, opts, session) do
     cond do
-      :ets.insert_new(@nodes, {node_id, opts, session}) ->
+      :ets.insert_new(@nodes, {node_id, opts, session, make_ref()}) ->
         fn -> :ets.delete(@nodes, node_id) end
 
       session(node_id) == nil ->
@@ -152,10 +172,12 @@ defmodule SecantClient.NodeSupervisor do
     end
   end
 
-  defp start_services(opts) do
+  defp start_services(node_id, opts) do
+    [{_node_id, _opts, _session, ref}] = :ets.lookup(@nodes, node_id)
+
     spec =
       Supervisor.child_spec({NodeServices, opts},
-        start: {NodeServices, :start_remembered, [opts]}
+        start: {NodeServices, :start_remembered, [opts, ref]}
       )
 
     DynamicSupervisor.start_child(__MODULE__, spec)
@@ -169,8 +191,9 @@ defmodule SecantClient.NodeSupervisor do
     end
   end
 
-  # Starting and forgetting a node are several steps each. One after the other,
-  # a node can't stay remembered that was stopped while it was being started.
+  # Starting and stopping a node are several steps each. One after the other, a
+  # node can't stay remembered that was stopped while it was being started, and
+  # one that is started while it is being stopped is not taken as running.
   defp locked(node_id, fun),
     do: :global.trans({{__MODULE__, node_id}, self()}, fun, [node()])
 
@@ -196,8 +219,8 @@ defmodule SecantClient.NodeSupervisor do
   end
 
   defp restore_node(node_id) do
-    with [{_node_id, opts, _session}] <- :ets.lookup(@nodes, node_id),
-         {:error, {:already_started, pid}} <- start_services(opts) do
+    with [{_node_id, opts, _session, _ref}] <- :ets.lookup(@nodes, node_id),
+         {:error, {:already_started, pid}} <- start_services(node_id, opts) do
       if DynamicSupervisor.which_children(__MODULE__) |> Enum.any?(&(elem(&1, 1) == pid)),
         do: :ok,
         else: :still_registered

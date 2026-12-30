@@ -21,6 +21,9 @@ defmodule SecantClient.NodeTable.Owner do
 
   @impl true
   def init(node_id) do
+    # After a crash, the table of the previous owner can still be there. It goes
+    # with that process, so it must not be used.
+    NodeTable.disown(node_id)
     {:ok, _table} = NodeTable.start(node_id)
     # The remembered session, not the one in the node's start options: that
     # one may have ended since.

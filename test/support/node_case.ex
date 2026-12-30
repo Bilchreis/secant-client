@@ -88,8 +88,11 @@ defmodule SecantClient.NodeCase do
 
   # Stops the NodeSupervisor with its nodes. In this way, not with a crash, as
   # three crashes within five seconds end the tree all tests share.
-  def stop_node_supervisor,
-    do: :ok = Supervisor.terminate_child(SecantClient.Supervisor, NodeSupervisor)
+  def stop_node_supervisor do
+    # the other tests need it, also if this one fails
+    on_exit(fn -> Supervisor.restart_child(SecantClient.Supervisor, NodeSupervisor) end)
+    :ok = Supervisor.terminate_child(SecantClient.Supervisor, NodeSupervisor)
+  end
 
   # As it runs after a crash, but without its nodes
   def start_node_supervisor,

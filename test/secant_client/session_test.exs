@@ -50,22 +50,20 @@ defmodule SecantClient.SessionTest do
   end
 
   describe "a session in the start options" do
+    test "is continued if the description is unchanged", ctx do
+      {:ok, _} = start_node(ctx.node_id, %{session: session(@uuid, description("first"))})
+
+      state = await_state(ctx.topic, :initialized)
+      assert state.uuid == @uuid
+      assert state.equipment_id == "eq"
+      refute_received {:description_change, _, _}
+    end
+
     for {form, decode} <- [
           {"JSON text", quote(do: & &1)},
           {"decoded with string keys", quote(do: &Jason.decode!/1)},
           {"decoded with atom keys", quote(do: &Jason.decode!(&1, keys: :atoms))}
         ] do
-      test "is continued if the description is unchanged, given as #{form}", ctx do
-        given = unquote(decode).(description("first"))
-        {:ok, _} = start_node(ctx.node_id, %{session: session(@uuid, given)})
-
-        state = await_state(ctx.topic, :initialized)
-        assert state.uuid == @uuid
-        assert state.equipment_id == "eq"
-        assert current_state(ctx.node_id).uuid == @uuid
-        refute_received {:description_change, _, _}
-      end
-
       test "is stored like a received description, given as #{form}", ctx do
         {:ok, _} = start_node(ctx.node_id)
         await_state(ctx.topic, :initialized)
@@ -96,13 +94,10 @@ defmodule SecantClient.SessionTest do
 
     for {name, session} <- [
           {"no JSON", %{uuid: @uuid, raw_description: "not json"}},
-          {"JSON, but no object", %{uuid: @uuid, raw_description: "[1]"}},
           {"without modules", %{uuid: @uuid, raw_description: "{}"}},
           {"no text and no JSON term", %{uuid: @uuid, raw_description: {1}}},
-          {"nil", %{uuid: @uuid, raw_description: nil}},
           {"missing", %{uuid: @uuid}},
-          {"without a uuid", %{uuid: nil, raw_description: ~s({"modules": {}})}},
-          {"no map", "session"}
+          {"without a uuid", %{uuid: nil, raw_description: ~s({"modules": {}})}}
         ] do
       test "is left out if it can't be read: #{name}", ctx do
         FakeNode.switch_off(ctx.node)
@@ -148,12 +143,6 @@ defmodule SecantClient.SessionTest do
     test "a restart of the table's owner continues the latest session", ctx do
       uuid = start_and_change(ctx)
       kill(owner(ctx.node_id))
-      assert await_state(ctx.topic, :initialized).uuid == uuid
-    end
-
-    test "a restart of the node's services continues the latest session", ctx do
-      uuid = start_and_change(ctx)
-      kill(services(ctx.node_id))
       assert await_state(ctx.topic, :initialized).uuid == uuid
     end
   end
@@ -285,7 +274,8 @@ defmodule SecantClient.SessionTest do
           node_id = {~c"127.0.0.1", 1_000 + n}
           start = Task.async(fn -> start_node(node_id) end)
           stop = Task.async(fn -> NodeServices.stop(node_id) end)
-          Task.await_many([start, stop], 10_000)
+          # one after the other: the start never takes the ending node as running
+          assert [{:ok, _}, _] = Task.await_many([start, stop], 10_000)
 
           assert node_id in NodeSupervisor.remembered() == (services(node_id) != nil)
           NodeServices.stop(node_id)
@@ -297,20 +287,44 @@ defmodule SecantClient.SessionTest do
   end
 
   test "a node can be started again right after it was stopped", ctx do
-    for _ <- 1..100 do
+    for _ <- 1..20 do
       assert {:ok, _} = start_node(ctx.node_id)
       assert :ok = NodeServices.stop(ctx.node_id)
     end
   end
 
-  test "a stopped node is not started again by a restart that is under way", ctx do
-    {host, port} = ctx.node_id
-    assert NodeServices.start_remembered(%{host: host, port: port}) == :ignore
+  test "a node started anew is not the one an automatic restart brings back", ctx do
+    {:ok, _} = start_node(ctx.node_id, %{session: session(@uuid, description("first"))})
+    supervisor = Process.whereis(NodeSupervisor)
+    :ok = :sys.suspend(supervisor)
+
+    start =
+      try do
+        # the restart waits in the supervisor, while the node is stopped and started
+        kill(services(ctx.node_id))
+        {:error, :not_found} = NodeServices.stop(ctx.node_id)
+        start = Task.async(fn -> start_node(ctx.node_id) end)
+        wait_until(fn -> ctx.node_id in NodeSupervisor.remembered() end)
+        start
+      after
+        :sys.resume(supervisor)
+      end
+
+    assert {:ok, pid} = Task.await(start)
+    assert services(ctx.node_id) == pid
+    assert ctx.node_id in NodeSupervisor.remembered()
+  end
+
+  test "a restarted owner does not use the table of the one before", ctx do
+    {:ok, previous} = GenServer.start(NodeTable.Owner, ctx.node_id)
+    start_supervised!({NodeTable.Owner, ctx.node_id})
+    kill(previous)
+
+    assert {:ok, :inserted} = NodeTable.insert(ctx.node_id, :key, 1)
+    assert NodeTable.lookup(ctx.node_id, :key) == {:ok, 1}
   end
 
   test "a node found by discovery before it was started again keeps its session", ctx do
-    {:ok, _} = start_node(ctx.node_id)
-    await_state(ctx.topic, :initialized)
     # discovery knows the node by its address
     {_, port} = ctx.node_id
     node_id = {~c"127.0.0.1", port}

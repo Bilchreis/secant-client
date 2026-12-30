@@ -25,7 +25,8 @@ defmodule SecantClient.NodeStatem do
   attempts that connect but fail the handshake do not move it. A
   `:disconnected` node without it was never connected. A node started with a
   session (see `SecantClient.NodeSupervisor.start_child/1`) was connected
-  before, but the time is not known: it gets that of the first attempt.
+  before, but the time is not known: if it is off, it gets the time of its
+  start.
 
   A node that answers `describe` with an error, or `*IDN?` or `describe` not
   at all, is `:could_not_initialize`. The handshake is repeated on the open
@@ -183,6 +184,7 @@ defmodule SecantClient.NodeStatem do
   def handle_event(:internal, :connect, :connecting, %{node_id: node_id, manual: manual} = state) do
     case @tcp_module.connected?(node_id) do
       true ->
+        drop_socket_messages()
         updated_state = mark_connected(state)
         publish_new_node(state, state.pubsub_topic)
         {:next_state, :connected, updated_state, {:next_event, :internal, :handshake}}
@@ -215,6 +217,7 @@ defmodule SecantClient.NodeStatem do
   def handle_event(:internal, :connect, :disconnected, %{node_id: node_id} = state) do
     case @tcp_module.connected?(node_id) do
       true ->
+        drop_socket_messages()
         updated_state = mark_connected(state)
         publish_statechange(updated_state, state.pubsub_topic)
         {:next_state, :connected, updated_state, {:next_event, :internal, :handshake}}
@@ -538,30 +541,34 @@ defmodule SecantClient.NodeStatem do
     {:next_state, :disconnected, updated_state, {:next_event, :internal, :connect}}
   end
 
-  # So does an answer that arrives after the handshake timed out: run it again
-  # at once, on the same connection.
+  # So does an answer that arrives after the handshake timed out waiting for
+  # it: run it again at once, on the same connection. After any other failure
+  # it is one answer too many. Retrying at once would then never end with a
+  # node that always sends more than one.
   def handle_event(:info, message, :could_not_initialize, %{handshake_failure: failure} = state)
-      when is_tuple(message) and
-             (elem(message, 0) == :describe or
-                (elem(message, 0) == :identification and failure == :no_idn)) do
-    Logger.debug("Late #{elem(message, 0)} of #{state.pubsub_topic}, retrying the handshake")
-    {:keep_state_and_data, {:next_event, :internal, :handshake}}
+      when is_tuple(message) and elem(message, 0) in [:identification, :describe] do
+    if {elem(message, 0), failure} in [
+         identification: :no_idn,
+         describe: :no_idn,
+         describe: :no_description
+       ] do
+      Logger.debug("Late #{elem(message, 0)} of #{state.pubsub_topic}, retrying the handshake")
+      {:keep_state_and_data, {:next_event, :internal, :handshake}}
+    else
+      :keep_state_and_data
+    end
   end
 
-  # The node has answered a later *IDN? already, and then failed on describe.
-  # Retrying at once would only ask for the same error again.
-  def handle_event(:info, {:identification, _idn}, :could_not_initialize, _state) do
-    :keep_state_and_data
-  end
-
-  # A late error says why the handshake failed. It is repeated as planned.
+  # A late error says why the handshake failed. It is repeated as planned, or
+  # at once if the answer that was missing arrives after all.
   def handle_event(
         :info,
         {:error_describe, _specifier, error_class, error_text, _error_dict},
         :could_not_initialize,
         state
       ) do
-    {:keep_state, note_handshake_failure(state, state, {error_class, error_text})}
+    updated_state = note_handshake_failure(state, state, {error_class, error_text})
+    {:keep_state, %{updated_state | handshake_failure: state.handshake_failure}}
   end
 
   # Already disconnected (or about to check the connection): nothing to do.
@@ -587,13 +594,17 @@ defmodule SecantClient.NodeStatem do
   end
 
   # The pause between handshakes starts over with a new connection.
-  # TcpConnection announces it before it answers connected?/1, so the message
-  # may still be waiting: drop it, or a failed handshake is repeated at once.
-  defp mark_connected(state) do
+  defp mark_connected(state),
+    do: %{state | state: :connected, handshake_delay: @handshake_retry_delay}
+
+  # For when TcpConnection has just said that it is connected. What it reported
+  # before that is still waiting, and would repeat the handshake at once.
+  defp drop_socket_messages do
     receive do
-      :socket_connected -> mark_connected(state)
+      message when message in [:socket_connected, :socket_disconnected] ->
+        drop_socket_messages()
     after
-      0 -> %{state | state: :connected, handshake_delay: @handshake_retry_delay}
+      0 -> :ok
     end
   end
 
@@ -606,6 +617,15 @@ defmodule SecantClient.NodeStatem do
         handshake_failure: nil,
         handshake_delay: @handshake_retry_delay
     }
+  end
+
+  # The connection was lost, which says nothing about the node's answers.
+  # TcpConnection reports when it is back. The timer is for the case that it
+  # still takes itself for connected.
+  defp handshake_failed(_previous_state, state, :disconnected) do
+    updated_state = mark_disconnected(state)
+    publish_statechange(updated_state, state.pubsub_topic)
+    {:next_state, :disconnected, updated_state, {{:timeout, :reconnect}, @reconnect_timeout, nil}}
   end
 
   # Repeats the handshake after a pause. `previous_state` is the state before
@@ -740,27 +760,50 @@ defmodule SecantClient.NodeStatem do
   end
 
   defp send_idn_message(node_id) do
-    @tcp_module.send_message(node_id, ~c"*IDN?\n")
-
-    receive do
-      {:identification, %IDN{} = idn} -> {:ok, idn}
-    after
-      @handshake_timeout -> {:error, :no_idn}
+    with :ok <- send_handshake_message(node_id, ~c"*IDN?\n") do
+      receive do
+        {:identification, %IDN{} = idn} -> {:ok, idn}
+        :socket_disconnected -> {:error, :disconnected}
+      after
+        @handshake_timeout -> {:error, :no_idn}
+      end
     end
   end
 
   defp send_describe_message(node_id) do
-    @tcp_module.send_message(node_id, ~c"describe\n")
+    drop_descriptions()
 
+    with :ok <- send_handshake_message(node_id, ~c"describe\n") do
+      receive do
+        {:describe, specifier, parsed_description, raw_description} ->
+          Logger.debug("Description received")
+          {:ok, specifier, parsed_description, raw_description}
+
+        {:error_describe, _specifier, error_class, error_text, _error_dict} ->
+          {:error, {error_class, error_text}}
+
+        :socket_disconnected ->
+          {:error, :disconnected}
+      after
+        @handshake_timeout -> {:error, :no_description}
+      end
+    end
+  end
+
+  defp send_handshake_message(node_id, message) do
+    with {:error, _reason} <- @tcp_module.send_message(node_id, message),
+         do: {:error, :disconnected}
+  end
+
+  # Late answers to the describe of an earlier attempt. The node answers in
+  # order, so they are here before its answer to the *IDN? of this one.
+  defp drop_descriptions do
     receive do
-      {:describe, specifier, parsed_description, raw_description} ->
-        Logger.debug("Description received")
-        {:ok, specifier, parsed_description, raw_description}
-
-      {:error_describe, _specifier, error_class, error_text, _error_dict} ->
-        {:error, {error_class, error_text}}
+      message
+      when is_tuple(message) and elem(message, 0) in [:describe, :error_describe] ->
+        drop_descriptions()
     after
-      @handshake_timeout -> {:error, :no_description}
+      0 -> :ok
     end
   end
 
