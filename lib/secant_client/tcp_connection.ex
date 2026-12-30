@@ -1,7 +1,7 @@
 defmodule SecantClient.TcpConnection do
   @moduledoc """
   Owns the TCP socket of one SEC node and reconnects when it drops: at once,
-  or after `reconnect_backoff` if the connection lasted no longer than that.
+  or after `reconnect_backoff` if the connection lasted less than that.
 
   Received data is split into lines here and each line is handed to
   `SecantClient.Parser` in arrival order. The socket runs in `{:active, :once}`

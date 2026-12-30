@@ -338,6 +338,20 @@ defmodule SecantClient.SessionTest do
     assert NodeSupervisor.session(ctx.node_id) == session
   end
 
+  test "a start that fails leaves no session at a node that had none", ctx do
+    FakeNode.switch_off(ctx.node)
+    {:ok, _} = start_node(ctx.node_id)
+    stop_node_supervisor()
+
+    session = session(@uuid, description("first"))
+    assert {:noproc, _} = catch_exit(start_node(ctx.node_id, %{session: session}))
+    assert ctx.node_id in NodeSupervisor.remembered()
+    assert NodeSupervisor.session(ctx.node_id) == nil
+
+    start_node_supervisor()
+    NodeSupervisor.restore()
+  end
+
   test "a start waits for the end of a node that stops itself", ctx do
     {:ok, pid} = start_node(ctx.node_id)
     # as after a failed manual connect, when the state machine has ended

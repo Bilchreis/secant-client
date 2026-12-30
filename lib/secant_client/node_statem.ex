@@ -31,7 +31,8 @@ defmodule SecantClient.NodeStatem do
   A node that answers `describe` with an error, or `*IDN?` or `describe` not
   at all, is `:could_not_initialize`. The handshake is repeated on the open
   connection until it succeeds, first after 5 s, then after twice as long each
-  time, up to 60 s. The state does not change meanwhile. `handshake_error` in
+  time, up to 60 s (`:handshake_retry_delay` and `:handshake_retry_max` in the
+  compile-time config, in ms). The state does not change meanwhile. `handshake_error` in
   the state is the last error, as `%{class: class, text: text}`. It is `nil` if
   there was no answer, and once the node is initialized.
   """
@@ -644,8 +645,9 @@ defmodule SecantClient.NodeStatem do
     error = handshake_error(failure)
 
     known? =
-      failure == previous_state.handshake_failure or
-        (error != nil and error == previous_state.handshake_error)
+      if error,
+        do: error == previous_state.handshake_error,
+        else: failure == previous_state.handshake_failure
 
     Logger.log(
       if(known?, do: :debug, else: :warning),

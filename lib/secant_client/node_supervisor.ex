@@ -161,35 +161,50 @@ defmodule SecantClient.NodeSupervisor do
   end
 
   defp start_node(node_id, opts, session) do
-    added = remember(node_id, opts, session)
+    remembered = remember(node_id, opts, session)
 
     try do
       start_services(node_id, opts)
     catch
       :exit, reason ->
-        if added, do: forget(node_id)
+        undo(remembered, node_id, session)
         exit(reason)
     else
       {:ok, _pid} = started ->
         :ets.update_element(@nodes, node_id, {2, opts})
         started
 
+      # An automatic restart was faster, and may have taken the session.
+      {:error, {:already_started, _pid}} = running when remembered == :session ->
+        running
+
       not_started ->
-        if added, do: forget(node_id)
+        undo(remembered, node_id, session)
         not_started
     end
   end
 
-  # Returns whether the node is new, and to be forgotten if the start fails. One
-  # that was remembered stays so with the session it is given here: an automatic
-  # restart may have started it with that already.
+  # Returns what is new: the node, only its session, or nothing.
   defp remember(node_id, opts, session) do
-    added = :ets.insert_new(@nodes, {node_id, opts, session, make_ref()})
+    cond do
+      :ets.insert_new(@nodes, {node_id, opts, session, make_ref()}) -> :node
+      session != nil and swap_session(node_id, nil, session) -> :session
+      true -> :nothing
+    end
+  end
 
-    if not added and session != nil and session(node_id) == nil,
-      do: remember_session(node_id, session)
+  defp undo(:node, node_id, _session), do: forget(node_id)
+  defp undo(:session, node_id, session), do: swap_session(node_id, session, nil)
+  defp undo(:nothing, _node_id, _session), do: :ok
 
-    added
+  # In one step, as an automatic restart does not wait for the lock and the
+  # node can change its session at any time.
+  defp swap_session(node_id, from, to) do
+    row = {:"$1", :"$2", :"$3", :"$4"}
+    guards = [{:"=:=", :"$1", {:const, node_id}}, {:"=:=", :"$3", {:const, from}}]
+    new_row = {{:"$1", :"$2", {:const, to}, :"$4"}}
+
+    :ets.select_replace(@nodes, [{row, guards, [new_row]}]) == 1
   end
 
   defp start_services(node_id, opts) do

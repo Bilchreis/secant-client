@@ -224,6 +224,9 @@ defmodule SecantClient.HandshakeTest do
       capture_log([level: :warning], fn ->
         start_with_session(ctx)
         await_state(ctx.topic, :could_not_initialize)
+        pause_long_after_next_failure(ctx)
+        for _ <- 1..2, do: await_request("describe")
+        current_state(ctx.node_id)
         FakeNode.say(ctx.node, Enum.join([@error, @error, @error], "\n"))
         assert await_state(ctx.topic, :could_not_initialize).handshake_error == @kept
         current_state(ctx.node_id)
