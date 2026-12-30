@@ -12,7 +12,7 @@ defmodule SecantClient.FakeNode do
 
   def node_id(node), do: {~c"localhost", GenServer.call(node, :port)}
 
-  # `reply` is the line to send, nil for no answer
+  # `reply` is the line to send, nil for no answer, :close to hang up
   def answer(node, request, reply), do: GenServer.call(node, {:answer, request, reply})
 
   def describe(node, json), do: answer(node, "describe", "describing . " <> json)
@@ -81,7 +81,12 @@ defmodule SecantClient.FakeNode do
       request ->
         time = System.monotonic_time(:millisecond)
         send(state.owner, {:request, state.connection, request, time})
-        if reply = state.answers[request], do: :gen_tcp.send(socket, reply <> "\n")
+
+        case state.answers[request] do
+          nil -> :ok
+          :close -> :gen_tcp.close(socket)
+          reply -> :gen_tcp.send(socket, reply <> "\n")
+        end
     end
 
     {:noreply, state}

@@ -315,6 +315,41 @@ defmodule SecantClient.SessionTest do
     assert ctx.node_id in NodeSupervisor.remembered()
   end
 
+  test "a start that comes too late leaves the session of the running node", ctx do
+    FakeNode.switch_off(ctx.node)
+    {:ok, _} = start_node(ctx.node_id)
+    supervisor = Process.whereis(NodeSupervisor)
+    session = session(@uuid, description("first"))
+    :ok = :sys.suspend(supervisor)
+
+    start =
+      try do
+        # the automatic restart waits in the supervisor, before the start
+        kill(services(ctx.node_id))
+        start = Task.async(fn -> start_node(ctx.node_id, %{session: session}) end)
+        wait_until(fn -> NodeSupervisor.session(ctx.node_id) == session end)
+        start
+      after
+        :sys.resume(supervisor)
+      end
+
+    assert {:error, {:already_started, _}} = Task.await(start)
+    assert current_state(ctx.node_id).uuid == @uuid
+    assert NodeSupervisor.session(ctx.node_id) == session
+  end
+
+  test "a start waits for the end of a node that stops itself", ctx do
+    {:ok, pid} = start_node(ctx.node_id)
+    # as after a failed manual connect, when the state machine has ended
+    NodeSupervisor.forget(ctx.node_id)
+    start = Task.async(fn -> start_node(ctx.node_id) end)
+    assert Task.yield(start, 100) == nil
+
+    :ok = Supervisor.stop(pid)
+    assert {:ok, _} = Task.await(start)
+    assert ctx.node_id in NodeSupervisor.remembered()
+  end
+
   test "a restarted owner does not use the table of the one before", ctx do
     {:ok, previous} = GenServer.start(NodeTable.Owner, ctx.node_id)
     start_supervised!({NodeTable.Owner, ctx.node_id})

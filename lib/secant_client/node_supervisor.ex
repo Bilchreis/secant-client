@@ -23,6 +23,8 @@ defmodule SecantClient.NodeSupervisor do
   # How long restore/0 waits for a node's previous processes to be gone
   @restore_tries 50
   @restore_pause 100
+  # How long a start waits for the end of a node that is being stopped
+  @ending_timeout 1_000
 
   def start_link(init_arg) do
     DynamicSupervisor.start_link(__MODULE__, init_arg, name: __MODULE__)
@@ -119,8 +121,9 @@ defmodule SecantClient.NodeSupervisor do
   defp stop_services(pid) do
     Supervisor.stop(pid, :normal)
   catch
-    # it ended by itself at the same time
-    :exit, {reason, _call} when reason in [:noproc, :shutdown] -> :ok
+    # It ended by itself at the same time: there is no timeout, so this is the
+    # only way to fail.
+    :exit, _reason -> :ok
   end
 
   # The node is remembered before it is started, as NodeTable.Owner takes the
@@ -130,21 +133,41 @@ defmodule SecantClient.NodeSupervisor do
     node_id = {opts[:host], opts[:port]}
 
     locked(node_id, fn ->
-      case running(node_id) do
-        nil -> start_node(node_id, opts, session)
-        pid -> {:error, {:already_started, pid}}
-      end
+      pid = running(node_id)
+
+      if pid == nil or ending?(node_id, pid),
+        do: start_node(node_id, opts, session),
+        else: {:error, {:already_started, pid}}
     end)
   end
 
+  # A node that runs but is not remembered is being stopped: wait for its end.
+  # The lock does not cover this if its state machine stops it, as that is the
+  # first process to end.
+  defp ending?(node_id, pid) do
+    if :ets.member(@nodes, node_id) do
+      false
+    else
+      ref = Process.monitor(pid)
+
+      receive do
+        {:DOWN, ^ref, :process, ^pid, _reason} -> true
+      after
+        @ending_timeout ->
+          Process.demonitor(ref, [:flush])
+          false
+      end
+    end
+  end
+
   defp start_node(node_id, opts, session) do
-    undo = remember(node_id, opts, session)
+    added = remember(node_id, opts, session)
 
     try do
       start_services(node_id, opts)
     catch
       :exit, reason ->
-        undo.()
+        if added, do: forget(node_id)
         exit(reason)
     else
       {:ok, _pid} = started ->
@@ -152,24 +175,21 @@ defmodule SecantClient.NodeSupervisor do
         started
 
       not_started ->
-        undo.()
+        if added, do: forget(node_id)
         not_started
     end
   end
 
-  # Returns what to do if the start fails.
+  # Returns whether the node is new, and to be forgotten if the start fails. One
+  # that was remembered stays so with the session it is given here: an automatic
+  # restart may have started it with that already.
   defp remember(node_id, opts, session) do
-    cond do
-      :ets.insert_new(@nodes, {node_id, opts, session, make_ref()}) ->
-        fn -> :ets.delete(@nodes, node_id) end
+    added = :ets.insert_new(@nodes, {node_id, opts, session, make_ref()})
 
-      session(node_id) == nil ->
-        remember_session(node_id, session)
-        fn -> remember_session(node_id, nil) end
+    if not added and session != nil and session(node_id) == nil,
+      do: remember_session(node_id, session)
 
-      true ->
-        fn -> :ok end
-    end
+    added
   end
 
   defp start_services(node_id, opts) do

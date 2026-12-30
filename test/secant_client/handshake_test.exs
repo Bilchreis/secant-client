@@ -172,10 +172,10 @@ defmodule SecantClient.HandshakeTest do
   test "an answer to an earlier describe does not end a later handshake", ctx do
     FakeNode.answer(ctx.node, "describe", nil)
     start_with_session(ctx)
-    await_state(ctx.topic, :could_not_initialize)
     await_request("*IDN?")
-
+    await_request("describe")
     FakeNode.answer(ctx.node, "*IDN?", nil)
+    await_state(ctx.topic, :could_not_initialize)
     await_request("*IDN?")
     # while the second attempt waits for the *IDN? answer
     FakeNode.say(ctx.node, @error)
@@ -202,6 +202,34 @@ defmodule SecantClient.HandshakeTest do
     topic = ctx.topic
     assert_receive {:state_change, ^topic, published}, 400
     assert %{state: :disconnected, handshake_error: @kept} = published
+  end
+
+  test "a node that hangs up is not connected to without a pause", ctx do
+    FakeNode.answer(ctx.node, "*IDN?", :close)
+    {:ok, _} = start_node(ctx.node_id, %{reconnect_backoff: 100})
+
+    times =
+      for connection <- 1..3 do
+        assert_receive {:request, ^connection, "*IDN?", time}, 3_000
+        time
+      end
+
+    assert Enum.all?(pauses(times), &(&1 >= 100))
+  end
+
+  test "an error that is still the same is no news when it comes late", ctx do
+    FakeNode.answer(ctx.node, "describe", nil)
+
+    log =
+      capture_log([level: :warning], fn ->
+        start_with_session(ctx)
+        await_state(ctx.topic, :could_not_initialize)
+        FakeNode.say(ctx.node, Enum.join([@error, @error, @error], "\n"))
+        assert await_state(ctx.topic, :could_not_initialize).handshake_error == @kept
+        current_state(ctx.node_id)
+      end)
+
+    assert [_] = Regex.scan(~r/#{ctx.topic} failed.*still starting/, log)
   end
 
   defp flush_requests do

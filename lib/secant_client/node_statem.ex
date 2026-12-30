@@ -641,10 +641,14 @@ defmodule SecantClient.NodeStatem do
   # The same failure as before is no news: it is not published again, and not
   # logged as a warning.
   defp note_handshake_failure(previous_state, state, failure) do
-    level = if failure == previous_state.handshake_failure, do: :debug, else: :warning
+    error = handshake_error(failure)
+
+    known? =
+      failure == previous_state.handshake_failure or
+        (error != nil and error == previous_state.handshake_error)
 
     Logger.log(
-      level,
+      if(known?, do: :debug, else: :warning),
       "Handshake with #{state.pubsub_topic} failed: #{describe_failure(failure)}. " <>
         "It is repeated until the node answers."
     )
@@ -653,7 +657,7 @@ defmodule SecantClient.NodeStatem do
       state
       | state: :could_not_initialize,
         handshake_failure: failure,
-        handshake_error: handshake_error(failure)
+        handshake_error: error
     }
 
     shown = [:state, :idn, :handshake_error]
@@ -759,7 +763,12 @@ defmodule SecantClient.NodeStatem do
     end
   end
 
+  # Late answers to earlier attempts are dropped before each request. The node
+  # answers in order, so what it sent to an earlier describe is here before its
+  # answer to the *IDN? of this attempt.
   defp send_idn_message(node_id) do
+    drop_answers(:identification)
+
     with :ok <- send_handshake_message(node_id, ~c"*IDN?\n") do
       receive do
         {:identification, %IDN{} = idn} -> {:ok, idn}
@@ -771,7 +780,8 @@ defmodule SecantClient.NodeStatem do
   end
 
   defp send_describe_message(node_id) do
-    drop_descriptions()
+    drop_answers(:describe)
+    drop_answers(:error_describe)
 
     with :ok <- send_handshake_message(node_id, ~c"describe\n") do
       receive do
@@ -795,13 +805,9 @@ defmodule SecantClient.NodeStatem do
          do: {:error, :disconnected}
   end
 
-  # Late answers to the describe of an earlier attempt. The node answers in
-  # order, so they are here before its answer to the *IDN? of this one.
-  defp drop_descriptions do
+  defp drop_answers(kind) do
     receive do
-      message
-      when is_tuple(message) and elem(message, 0) in [:describe, :error_describe] ->
-        drop_descriptions()
+      message when is_tuple(message) and elem(message, 0) == kind -> drop_answers(kind)
     after
       0 -> :ok
     end
