@@ -8,6 +8,11 @@ defmodule SecantClient.NodeSupervisor do
   crashed, or a registry it depends on did), `restore/0` starts them again:
   a node connected by hand would otherwise be gone for good, a discovered one
   until its next announcement.
+
+  The node's session is kept with them: the uuid and the description it stands
+  for. It follows the node, so after a restart a node with an unchanged
+  description keeps its uuid. A host application can hand over a session it has
+  stored, see `start_child/1`.
   """
 
   alias SecantClient.{NodeServices, NodeStatem}
@@ -28,15 +33,32 @@ defmodule SecantClient.NodeSupervisor do
     DynamicSupervisor.init(strategy: :one_for_one)
   end
 
-  def start_child(opts) do
-    opts = Map.put(opts, :restart, :transient)
+  @doc """
+  Starts a node and remembers it. `opts` is a map:
 
-    DynamicSupervisor.start_child(__MODULE__, {NodeServices, opts})
-    |> remember(opts)
+    * `:host` - the address as a charlist, required
+    * `:port` - required
+    * `:reconnect_backoff` - ms between two attempts to connect
+    * `:manual` - `true` gives the node up if the first attempt to connect
+      fails. Default `false`. A node with a known session is never given up.
+    * `:session` - the session to continue:
+      `%{uuid: uuid, raw_description: description}`, with the description as
+      JSON text or decoded. The node has this uuid and description from the
+      start, and keeps the uuid if it reports the same description once it is
+      connected. If the session can't be read, that is logged and the node
+      starts without one.
+
+  If the node is remembered but not running, because it is about to be started
+  again, its remembered session is continued and not the given one, which can
+  only be older. A node that is running is left as it is.
+  """
+  def start_child(opts) do
+    opts |> Map.put(:restart, :transient) |> start_node()
   end
 
   @doc false
-  # Called by SecantClient.Supervisor, which owns the table.
+  # Called by SecantClient.Supervisor, which owns the table. Its rows are
+  # {node_id, opts, session}. The session is nil until there is one.
   def init_nodes_table do
     :ets.new(@nodes, [:set, :public, :named_table])
     :ok
@@ -45,42 +67,140 @@ defmodule SecantClient.NodeSupervisor do
       :ok
   end
 
-  defp remember({:ok, _pid} = result, opts) do
-    :ets.insert(@nodes, {{opts[:host], opts[:port]}, opts})
-    result
-  end
-
-  defp remember(result, _opts), do: result
+  @doc """
+  The ids `{host, port}` of the nodes that were started and not stopped again.
+  After a restart of this supervisor they can be missing among the running
+  nodes for a moment.
+  """
+  def remembered, do: :ets.select(@nodes, [{{:"$1", :_, :_}, [], [:"$1"]}])
 
   @doc false
-  # The node was stopped on purpose: do not start it again.
-  def forget(node_id) do
-    :ets.delete(@nodes, node_id)
+  def remembered?(node_id), do: :ets.member(@nodes, node_id)
+
+  @doc false
+  # The session the node had last, nil if it has none.
+  def session(node_id) do
+    case :ets.lookup(@nodes, node_id) do
+      [{_node_id, _opts, session}] -> session
+      [] -> nil
+    end
+  end
+
+  @doc false
+  # Does nothing for a node that was forgotten: update_element/3 adds no row.
+  def remember_session(node_id, session) do
+    :ets.update_element(@nodes, node_id, {3, session})
     :ok
   end
+
+  @doc false
+  # The node is stopped on purpose: do not start it again. Returns the
+  # NodeServices process to stop, nil if none is running.
+  def forget(node_id) do
+    locked(node_id, fn ->
+      :ets.delete(@nodes, node_id)
+      running(node_id)
+    end)
+  end
+
+  # The node is remembered before it is started, as NodeTable.Owner takes the
+  # session from the table.
+  defp start_node(opts) do
+    {session, opts} = Map.pop(opts, :session)
+    node_id = {opts[:host], opts[:port]}
+
+    locked(node_id, fn ->
+      case running(node_id) do
+        nil -> start_node(node_id, opts, session)
+        pid -> {:error, {:already_started, pid}}
+      end
+    end)
+  end
+
+  defp start_node(node_id, opts, session) do
+    undo = remember(node_id, opts, session)
+
+    try do
+      start_services(opts)
+    catch
+      :exit, reason ->
+        undo.()
+        exit(reason)
+    else
+      {:ok, _pid} = started ->
+        :ets.update_element(@nodes, node_id, {2, opts})
+        started
+
+      not_started ->
+        undo.()
+        not_started
+    end
+  end
+
+  # Returns what to do if the start fails.
+  defp remember(node_id, opts, session) do
+    cond do
+      :ets.insert_new(@nodes, {node_id, opts, session}) ->
+        fn -> :ets.delete(@nodes, node_id) end
+
+      session(node_id) == nil ->
+        remember_session(node_id, session)
+        fn -> remember_session(node_id, nil) end
+
+      true ->
+        fn -> :ok end
+    end
+  end
+
+  defp start_services(opts) do
+    spec =
+      Supervisor.child_spec({NodeServices, opts},
+        start: {NodeServices, :start_remembered, [opts]}
+      )
+
+    DynamicSupervisor.start_child(__MODULE__, spec)
+  end
+
+  # The registry still lists a process for a moment after it has ended.
+  defp running(node_id) do
+    case Registry.lookup(SecantClient.Registry.NodeServices, node_id) do
+      [{pid, _}] -> if Process.alive?(pid), do: pid
+      [] -> nil
+    end
+  end
+
+  # Starting and forgetting a node are several steps each. One after the other,
+  # a node can't stay remembered that was stopped while it was being started.
+  defp locked(node_id, fun),
+    do: :global.trans({{__MODULE__, node_id}, self()}, fun, [node()])
 
   @doc false
   # Starts every remembered node that is not running. Runs after each
   # (re)start of this supervisor, see SecantClient.Supervisor.
   def restore do
-    for {node_id, opts} <- :ets.tab2list(@nodes), do: restore(node_id, opts, @restore_tries)
+    for node_id <- remembered(), do: restore(node_id, @restore_tries)
     :ok
   end
 
   # A supervisor that was killed leaves the nodes' processes behind for a
   # moment, still registered: try again until they are gone.
-  defp restore(node_id, opts, tries) do
-    case DynamicSupervisor.start_child(__MODULE__, {NodeServices, opts}) do
-      {:error, {:already_started, pid}} when tries > 0 ->
-        if DynamicSupervisor.which_children(__MODULE__) |> Enum.any?(&(elem(&1, 1) == pid)) do
-          :ok
-        else
-          Process.sleep(@restore_pause)
-          restore(node_id, opts, tries - 1)
-        end
+  defp restore(node_id, tries) do
+    case locked(node_id, fn -> restore_node(node_id) end) do
+      :still_registered when tries > 0 ->
+        Process.sleep(@restore_pause)
+        restore(node_id, tries - 1)
 
       _started_or_given_up ->
         :ok
+    end
+  end
+
+  defp restore_node(node_id) do
+    with [{_node_id, opts, _session}] <- :ets.lookup(@nodes, node_id),
+         {:error, {:already_started, pid}} <- start_services(opts) do
+      if DynamicSupervisor.which_children(__MODULE__) |> Enum.any?(&(elem(&1, 1) == pid)),
+        do: :ok,
+        else: :still_registered
     end
   end
 
@@ -101,6 +221,10 @@ defmodule SecantClient.NodeSupervisor do
     end)
   end
 
+  @doc """
+  The callback for `SecantClient.NodeDiscover`: starts the node that answered a
+  scan, unless it is running already.
+  """
   def start_child_from_discovery(ip, _port, discovery_message) do
     discover_map = Jason.decode!(discovery_message)
 
@@ -115,7 +239,7 @@ defmodule SecantClient.NodeSupervisor do
     }
 
     case Registry.lookup(SecantClient.Registry.NodeStatem, {chl_ip, node_port}) do
-      [] -> DynamicSupervisor.start_child(__MODULE__, {NodeServices, opts}) |> remember(opts)
+      [] -> start_node(opts)
       _ -> {:ok, :node_already_running}
     end
   end

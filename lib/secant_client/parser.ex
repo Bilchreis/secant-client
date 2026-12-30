@@ -210,23 +210,31 @@ defmodule SecantClient.Parser do
 
   def describe(node_id, specifier, data) do
     # Logger.debug("Describe message received. Specifier: #{specifier}, Data: #{data}")
-    {:ok, description} = Jason.decode(data, keys: :atoms)
-
-    opts = %{
-      host: elem(node_id, 0),
-      port: elem(node_id, 1)
-    }
-
-    parsed_description = parse_node_description(description, opts)
-
-    {:ok, :inserted} = NodeTable.insert(node_id, :description, parsed_description)
-    {:ok, :inserted} = NodeTable.insert(node_id, :raw_description, description)
+    {parsed_description, description} = read_description(node_id, data)
+    store_description(node_id, parsed_description, description)
 
     Registry.dispatch(SecantClient.Registry.NodeStatem, node_id, fn entries ->
       for {pid, _value} <- entries do
         send(pid, {:describe, specifier, parsed_description, description})
       end
     end)
+  end
+
+  @doc false
+  # {parsed, raw} of a description, as JSON text or decoded. A decoded one is
+  # encoded first: whatever its keys are, the result is the same as for the
+  # text the node sends, and so is its hash. Raises if it is no description.
+  def read_description({host, port}, data) when is_binary(data) do
+    {:ok, description} = Jason.decode(data, keys: :atoms)
+    {parse_node_description(description, %{host: host, port: port}), description}
+  end
+
+  def read_description(node_id, data), do: read_description(node_id, Jason.encode!(data))
+
+  @doc false
+  def store_description(node_id, parsed_description, description) do
+    {:ok, :inserted} = NodeTable.insert(node_id, :description, parsed_description)
+    {:ok, :inserted} = NodeTable.insert(node_id, :raw_description, description)
   end
 
   def inactive(node_id) do

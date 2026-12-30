@@ -90,4 +90,32 @@ defmodule SecantClient.SupervisorTest do
       assert Phoenix.PubSub.subscribe(:secant_client_pubsub, "new_node") == :ok
     end
   end
+
+  # Only the list of children is looked at: discovery would scan the network.
+  describe "discovery" do
+    setup do
+      Application.put_env(:secant_client, :start_node_discover, true)
+      on_exit(fn -> Application.put_env(:secant_client, :start_node_discover, false) end)
+    end
+
+    defp children(opts) do
+      {:ok, {_flags, children}} = SecantClient.Supervisor.init(opts)
+      Enum.map(children, & &1.id)
+    end
+
+    test "is started by default" do
+      assert List.last(children([])) == SecantClient.NodeDiscover
+    end
+
+    test "is not started with discover: false" do
+      assert SecantClient.NodeDiscover not in children(discover: false)
+      assert children(discover: false) == children([]) -- [SecantClient.NodeDiscover]
+    end
+
+    test "is not started if the config says so" do
+      Application.put_env(:secant_client, :start_node_discover, false)
+      assert SecantClient.NodeDiscover not in children([])
+      assert SecantClient.NodeDiscover not in children(discover: true)
+    end
+  end
 end

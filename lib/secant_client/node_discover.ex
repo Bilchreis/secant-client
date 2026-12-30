@@ -8,6 +8,14 @@ defmodule SecantClient.NodeDiscover do
   Finds SEC nodes on the local network with the SECoP UDP discovery broadcast,
   at start and every minute, and calls the callback for every node that
   answers with `callback.(ip, port, message)`.
+
+  `SecantClient.Supervisor` starts it. A host application that wants to start it
+  later passes `discover: false` there and puts this into a supervisor of its
+  own:
+
+      {SecantClient.NodeDiscover, &SecantClient.NodeSupervisor.start_child_from_discovery/3}
+
+  It is registered under its module name, so there can be only one.
   """
 
   alias SecantClient.SocketStruct
