@@ -20,7 +20,7 @@ defmodule SecantClient.Parser do
   require Logger
 
   @max_new_names 10_000
-  # the most an atom can have
+  # the most code points an atom can have
   @max_name_length 255
 
   defmodule Context do
@@ -270,7 +270,7 @@ defmodule SecantClient.Parser do
     max = Application.get_env(:secant_client, :max_new_names, @max_new_names)
 
     # before they are counted, as none of them would become an atom
-    if Enum.any?(names, &(String.length(&1) > @max_name_length)),
+    if Enum.any?(names, &(length(String.to_charlist(&1)) > @max_name_length)),
       do: raise(ArgumentError, "a name is longer than #{@max_name_length} characters")
 
     before =

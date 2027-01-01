@@ -46,9 +46,11 @@ defmodule SecantClient.DescriptionNamesTest do
   test "a name too long for an atom uses up nothing", ctx do
     {:ok, _} = NodeTable.start(ctx.node_id)
     {name, description} = with_names(60)
-    long = String.replace(description, name <> "_60", String.duplicate("x", 256))
 
-    for _ <- 1..3 do
+    # the limit is one of code points: an é can be two
+    for long <- [String.duplicate("x", 256), String.duplicate("e\u0301", 128)] do
+      long = String.replace(description, name <> "_60", long)
+
       assert_raise ArgumentError, ~r/longer than 255/, fn ->
         Parser.read_description(ctx.node_id, long)
       end
