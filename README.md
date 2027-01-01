@@ -13,7 +13,7 @@ Add `secant_client` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:secant_client, "~> 0.6.0"}
+    {:secant_client, "~> 0.7.0"}
   ]
 end
 ```
