@@ -20,6 +20,8 @@ defmodule SecantClient.Parser do
   require Logger
 
   @max_new_names 10_000
+  # the most an atom can have
+  @max_name_length 255
 
   defmodule Context do
     @moduledoc false
@@ -236,8 +238,11 @@ defmodule SecantClient.Parser do
   # text the node sends, and so is its hash. Raises if it is no description, or
   # one with too many new names.
   def read_description({host, port} = node_id, data) when is_binary(data) do
-    :ok = data |> Jason.decode!() |> new_names(MapSet.new()) |> allow_names(node_id)
-    {:ok, description} = Jason.decode(data, keys: :atoms)
+    # Not decoded a second time with atoms as keys: that would also make atoms
+    # of the keys in a value that a duplicate of its key hides.
+    decoded = Jason.decode!(data)
+    :ok = decoded |> new_names(MapSet.new()) |> allow_names(node_id)
+    description = atom_keys(decoded)
     {parse_node_description(description, %{host: host, port: port}), description}
   end
 
@@ -254,9 +259,19 @@ defmodule SecantClient.Parser do
   defp new_names(json, names) when is_list(json), do: Enum.reduce(json, names, &new_names/2)
   defp new_names(_json, names), do: names
 
+  defp atom_keys(%{} = json),
+    do: Map.new(json, fn {key, value} -> {String.to_atom(key), atom_keys(value)} end)
+
+  defp atom_keys(json) when is_list(json), do: Enum.map(json, &atom_keys/1)
+  defp atom_keys(json), do: json
+
   # Counted in the node's table, so a node gets no further by connecting again.
   defp allow_names(names, node_id) do
     max = Application.get_env(:secant_client, :max_new_names, @max_new_names)
+
+    # before they are counted, as none of them would become an atom
+    if Enum.any?(names, &(String.length(&1) > @max_name_length)),
+      do: raise(ArgumentError, "a name is longer than #{@max_name_length} characters")
 
     before =
       case NodeTable.lookup(node_id, :new_names) do

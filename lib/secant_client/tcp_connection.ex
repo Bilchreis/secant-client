@@ -15,7 +15,8 @@ defmodule SecantClient.TcpConnection do
 
   A line without an end would fill the memory. So when more than
   `:max_line_length` bytes have come without a newline, that is logged and the
-  connection is closed and opened again after `reconnect_backoff`:
+  connection is closed and opened again after `reconnect_backoff`. This is
+  checked after each chunk of data, so a line can be longer by one chunk.
 
       config :secant_client, max_line_length: 256 * 1024 * 1024
 
