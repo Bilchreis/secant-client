@@ -7,9 +7,19 @@ defmodule SecantClient.Parser do
   on `"value_update:<host>:<port>"` (errors as `{:error_update, ...}` on
   `"error_update:<host>:<port>"`). Replies to requests are sent to the node's
   `SecantClient.NodeStatem`.
+
+  The names in a description (modules, accessibles, properties) become atoms,
+  which are never freed, and too many of them end the VM. So the descriptions
+  of a node may add 10,000 names that are not atoms yet, counted from the start
+  of the node. A description that needs more is refused, as if it were
+  malformed. To allow more:
+
+      config :secant_client, max_new_names: 50_000
   """
   alias SecantClient.{IDN, NodeTable}
   require Logger
+
+  @max_new_names 10_000
 
   defmodule Context do
     @moduledoc false
@@ -223,13 +233,45 @@ defmodule SecantClient.Parser do
   @doc false
   # {parsed, raw} of a description, as JSON text or decoded. A decoded one is
   # encoded first: whatever its keys are, the result is the same as for the
-  # text the node sends, and so is its hash. Raises if it is no description.
-  def read_description({host, port}, data) when is_binary(data) do
+  # text the node sends, and so is its hash. Raises if it is no description, or
+  # one with too many new names.
+  def read_description({host, port} = node_id, data) when is_binary(data) do
+    :ok = data |> Jason.decode!() |> new_names(MapSet.new()) |> allow_names(node_id)
     {:ok, description} = Jason.decode(data, keys: :atoms)
     {parse_node_description(description, %{host: host, port: port}), description}
   end
 
   def read_description(node_id, data), do: read_description(node_id, Jason.encode!(data))
+
+  # Adds the keys in `json` that are not atoms yet.
+  defp new_names(%{} = json, names) do
+    Enum.reduce(json, names, fn {key, value}, names ->
+      names = if existing_atom(key) == :error, do: MapSet.put(names, key), else: names
+      new_names(value, names)
+    end)
+  end
+
+  defp new_names(json, names) when is_list(json), do: Enum.reduce(json, names, &new_names/2)
+  defp new_names(_json, names), do: names
+
+  # Counted in the node's table, so a node gets no further by connecting again.
+  defp allow_names(names, node_id) do
+    max = Application.get_env(:secant_client, :max_new_names, @max_new_names)
+
+    before =
+      case NodeTable.lookup(node_id, :new_names) do
+        {:ok, count} -> count
+        {:error, _reason} -> 0
+      end
+
+    count = before + MapSet.size(names)
+
+    if count > max,
+      do: raise(ArgumentError, "the description needs #{count} new names, the limit is #{max}")
+
+    {:ok, :inserted} = NodeTable.insert(node_id, :new_names, count)
+    :ok
+  end
 
   @doc false
   def store_description(node_id, parsed_description, description) do

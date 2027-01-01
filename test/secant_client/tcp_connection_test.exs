@@ -110,8 +110,15 @@ defmodule SecantClient.TcpConnectionSocketTest do
   alias SecantClient.TcpConnection
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   # A real listener standing in for the node.
-  setup do
+  setup ctx do
+    if limit = ctx[:max_line_length] do
+      Application.put_env(:secant_client, :max_line_length, limit)
+      on_exit(fn -> Application.delete_env(:secant_client, :max_line_length) end)
+    end
+
     {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
     {:ok, port} = :inet.port(listen)
     node_id = {~c"localhost", port}
@@ -163,6 +170,29 @@ defmodule SecantClient.TcpConnectionSocketTest do
 
     assert_receive {:value_update, "tc_mod", "value", [2, %{}]}, 1_000
     refute_received {:value_update, _, _, _}
+  end
+
+  @tag max_line_length: 100_000
+  test "a line that does not end is given up, and the node connected again", ctx do
+    {:ok, _} = Registry.register(SecantClient.Registry.NodeStatem, ctx.node_id, nil)
+
+    # in all more than the limit, but no line of it
+    line = ~s(update tc_mod:value ["#{String.duplicate("x", 90_000)}",{}]\n)
+    for _ <- 1..3, do: :ok = :gen_tcp.send(ctx.server, line)
+    for _ <- 1..3, do: assert_receive({:value_update, "tc_mod", "value", _}, 1_000)
+    refute_received :socket_disconnected
+
+    log =
+      capture_log(fn ->
+        _ = :gen_tcp.send(ctx.server, "update tc_mod:value [" <> String.duplicate("1", 200_000))
+        assert_receive :socket_disconnected, 1_000
+      end)
+
+    assert log =~ "more than 100000 bytes without a newline"
+
+    {:ok, server} = :gen_tcp.accept(ctx.listen, 1_000)
+    :ok = :gen_tcp.send(server, ~s(update tc_mod:value [5,{}]\n))
+    assert_receive {:value_update, "tc_mod", "value", [5, %{}]}, 1_000
   end
 
   test "a send to a node that stopped reading times out and reconnects", ctx do

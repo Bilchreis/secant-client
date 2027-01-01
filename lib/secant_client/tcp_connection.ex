@@ -13,6 +13,15 @@ defmodule SecantClient.TcpConnection do
   socket buffers are full. It then fails after `:send_timeout` with
   `{:error, :timeout}`, and the connection is closed and opened again.
 
+  A line without an end would fill the memory. So when more than
+  `:max_line_length` bytes have come without a newline, that is logged and the
+  connection is closed and opened again after `reconnect_backoff`:
+
+      config :secant_client, max_line_length: 256 * 1024 * 1024
+
+  The default is 128 MiB. The longest lines are the data of an acquisition:
+  1,000,000 points in one reply to `_get_data` are about 23 MB.
+
   The node's `SecantClient.NodeStatem` is told about the connection with
   `:socket_connected` and `:socket_disconnected` messages.
   """
@@ -31,6 +40,7 @@ defmodule SecantClient.TcpConnection do
   # connect attempt still gets its answer.
   @connect_timeout 3_000
   @call_timeout 5_000
+  @max_line_length 128 * 1024 * 1024
 
   ## Public API
 
@@ -94,6 +104,7 @@ defmodule SecantClient.TcpConnection do
       buffer: "",
       # The node's table and topics, resolved once for all lines
       parser: Parser.context({opts[:host], opts[:port]}),
+      max_line_length: Application.get_env(:secant_client, :max_line_length, @max_line_length),
       send_timeout: opts[:send_timeout] || @send_timeout,
       reconnect_backoff: opts[:reconnect_backoff] || 500,
       # Failed attempts since the last connection: only the first is logged
@@ -161,14 +172,9 @@ defmodule SecantClient.TcpConnection do
   def handle_event(:info, {:tcp, socket, data}, :connected, %{socket: socket} = state) do
     state = %{state | buffer: handle_data(state.buffer, data, state.parser)}
 
-    case :inet.setopts(socket, active: :once) do
-      :ok ->
-        {:keep_state, state}
-
-      {:error, reason} ->
-        Logger.error("TCP error on #{state.host}:#{state.port}: #{inspect(reason)}")
-        close(state)
-    end
+    if byte_size(state.buffer) > state.max_line_length,
+      do: line_too_long(state),
+      else: read_on(state)
   end
 
   def handle_event(:info, {:tcp_closed, socket}, :connected, %{socket: socket} = state) do
@@ -223,6 +229,29 @@ defmodule SecantClient.TcpConnection do
     {:stop_and_reply, :normal, {:reply, from, :ok}}
   end
 
+  defp read_on(state) do
+    case :inet.setopts(state.socket, active: :once) do
+      :ok ->
+        {:keep_state, state}
+
+      {:error, reason} ->
+        Logger.error("TCP error on #{state.host}:#{state.port}: #{inspect(reason)}")
+        close(state)
+    end
+  end
+
+  # Never connects again at once: the node may send the same line again.
+  defp line_too_long(state) do
+    Logger.error(
+      "#{state.host}:#{state.port} sent more than #{state.max_line_length} bytes " <>
+        "without a newline, reconnecting. It began with " <>
+        inspect(binary_part(state.buffer, 0, min(byte_size(state.buffer), 100)))
+    )
+
+    {:next_state, :disconnected, state, _reconnect} = close(state)
+    {:next_state, :disconnected, state, reconnect_later(state)}
+  end
+
   defp log_connected(%{connect_failures: 0} = state) do
     Logger.info("Connected to #{state.host}:#{state.port}")
   end
@@ -255,9 +284,11 @@ defmodule SecantClient.TcpConnection do
   # to a node that is down, would otherwise be connected to without a pause.
   defp reconnect(state) do
     if System.monotonic_time(:millisecond) - state.connected_at < state.reconnect_backoff,
-      do: {{:timeout, :reconnect}, state.reconnect_backoff, nil},
+      do: reconnect_later(state),
       else: {:next_event, :internal, :connect}
   end
+
+  defp reconnect_later(state), do: {{:timeout, :reconnect}, state.reconnect_backoff, nil}
 
   defp notify_statem(node_id, message) do
     Registry.dispatch(SecantClient.Registry.NodeStatem, node_id, fn entries ->
