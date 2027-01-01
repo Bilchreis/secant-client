@@ -337,6 +337,10 @@ defmodule SecantClient.NodeStatem do
                   "#{state.pubsub_topic} initialized (SECoP #{idn.version}), new description"
                 )
 
+                # Values of the previous description, possibly in another unit
+                # or type. The activation below brings the current ones.
+                NodeTable.clear_reports(node_id)
+
                 updated_state_descr =
                   apply_description_change(
                     mark_initialized(state),
@@ -486,6 +490,8 @@ defmodule SecantClient.NodeStatem do
         # Description changed update uuid, equipment_id and description
         false ->
           Logger.info("Description of #{state.pubsub_topic} changed, issuing a new uuid")
+          # No activation follows here, so the values still described are kept
+          NodeTable.prune(state.node_id, parsed_description)
           apply_description_change(state, parsed_description, raw_description)
       end
 
@@ -679,14 +685,13 @@ defmodule SecantClient.NodeStatem do
   defp describe_failure({class, text}),
     do: "error on describe, #{inspect(class)}: #{inspect(text)}"
 
-  # Store a changed description under a new uuid, drop values of modules and
-  # parameters that are no longer described, and announce the change.
+  # Store a changed description under a new uuid and announce the change. The
+  # caller has dropped the values that don't belong to it: if this process dies
+  # after the identity is stored, the next one sees no change any more.
   defp apply_description_change(state, parsed_description, raw_description) do
     updated_state =
       %{state | description: parsed_description, raw_description: raw_description}
       |> Map.merge(identity(generate_uuid(), parsed_description))
-
-    NodeTable.prune(state.node_id, parsed_description)
 
     # Before store_identity/1: if this process dies in between, the next one
     # sees the change again and corrects both. The other way round, the ended
