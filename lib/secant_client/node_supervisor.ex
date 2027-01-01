@@ -262,21 +262,16 @@ defmodule SecantClient.NodeSupervisor do
     end
   end
 
-  def get_active_nodes() do
-    Registry.select(SecantClient.Registry.NodeStatem, [
-      {{:"$1", :"$2", :"$3"}, [], [{{:"$1", :"$2", :"$3"}}]}
-    ])
-    |> Enum.reduce(%{}, fn {_id, pid, _value}, acc ->
-      case NodeStatem.get_state(pid) do
-        {:ok, state} ->
-          node_id = state.node_id
-
-          Map.put(acc, node_id, state)
-
-        _ ->
-          acc
-      end
-    end)
+  @doc """
+  The last published state of every node by its id, at once (see
+  `SecantClient.NodeStatem.fetch_state/1`).
+  """
+  def get_active_nodes do
+    for node_id <-
+          Registry.select(SecantClient.Registry.NodeStatem, [{{:"$1", :_, :_}, [], [:"$1"]}]),
+        {:ok, state} <- [NodeStatem.fetch_state(node_id)],
+        into: %{},
+        do: {node_id, state}
   end
 
   @doc """

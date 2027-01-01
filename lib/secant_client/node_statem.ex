@@ -35,6 +35,10 @@ defmodule SecantClient.NodeStatem do
   compile-time config, in ms). The state does not change meanwhile. `handshake_error` in
   the state is the last error, as `%{class: class, text: text}`. It is `nil` if
   there was no answer, and once the node is initialized.
+
+  During a handshake the process answers nobody until the node has answered or
+  time is up. `fetch_state/1` gives the last published state without asking the
+  process.
   """
 
   alias SecantClient.{IDN, NodeServices, NodeSupervisor, NodeTable, TcpConnection}
@@ -88,8 +92,46 @@ defmodule SecantClient.NodeStatem do
   @impl :gen_statem
   def callback_mode, do: :handle_event_function
 
+  @doc """
+  The state of a node from its state machine. Waits for it, also during a
+  handshake (see `fetch_state/1`).
+  """
   def get_state(pid) do
     :gen_statem.call(pid, :get_state)
+  end
+
+  # What only the state machine needs
+  @private_fields [
+    :pending,
+    :unsure,
+    :last_seen_update_ts,
+    :handshake_delay,
+    :handshake_failure
+  ]
+
+  @doc """
+  The last published state of a node, at once. Whoever has received a message
+  about a change gets at least that change.
+
+  It is the state `get_state/1` gives, without some internal fields. `:error` if
+  no process runs for the node, or if it has not published anything yet. A node
+  that is being connected is `:connecting` from the start of its process, except
+  with `manual: true`: then it is known only once it is connected.
+  """
+  @spec fetch_state({charlist(), :inet.port_number()}) :: {:ok, map()} | :error
+  def fetch_state(node_id) do
+    # the table outlives the process, so the state can be that of an earlier one
+    with [{pid, _value}] <- Registry.lookup(SecantClient.Registry.NodeStatem, node_id),
+         {:ok, table} <- NodeTable.fetch_table(node_id),
+         [{_key, {^pid, state}}] <- :ets.lookup(table, :statem_state),
+         true <- Process.alive?(pid) do
+      {:ok, state}
+    else
+      _ -> :error
+    end
+  rescue
+    # the table has just been deleted
+    ArgumentError -> :error
   end
 
   def describe(node_id), do: call(node_id, :describe)
@@ -177,6 +219,10 @@ defmodule SecantClient.NodeStatem do
     # the Owner, it holds the session NodeSupervisor remembers.
     state = restore_identity(state)
 
+    # The first attempt to connect can take seconds. A node that is given up if
+    # it fails is not there yet.
+    unless state.manual, do: store_state(%{state | state: :connecting})
+
     # No need to manually start TCP connection - supervisor handles it
     {:ok, @initial_state, state, {:next_event, :internal, :connect}}
   end
@@ -187,7 +233,7 @@ defmodule SecantClient.NodeStatem do
       true ->
         drop_socket_messages()
         updated_state = mark_connected(state)
-        publish_new_node(state, state.pubsub_topic)
+        publish_new_node(updated_state, state.pubsub_topic)
         {:next_state, :connected, updated_state, {:next_event, :internal, :handshake}}
 
       false ->
@@ -979,8 +1025,9 @@ defmodule SecantClient.NodeStatem do
   defp set_active(%{active: active} = state, active), do: state
 
   defp set_active(state, active) do
-    publish_secop_conn_state(active, state.pubsub_topic)
-    %{state | active: active}
+    state = %{state | active: active}
+    publish_secop_conn_state(state, state.pubsub_topic)
+    state
   end
 
   # A random (version 4) UUID.
@@ -991,7 +1038,18 @@ defmodule SecantClient.NodeStatem do
     Enum.join([p1, p2, p3, p4, p5], "-")
   end
 
+  # For fetch_state/1. Called before the change is announced. Without a table
+  # (its owner is restarting, and this process with it) there is nothing to do.
+  defp store_state(state) do
+    with {:ok, table} <- NodeTable.fetch_table(state.node_id),
+         do:
+           NodeTable.insert_into(table, statem_state: {self(), Map.drop(state, @private_fields)})
+  rescue
+    ArgumentError -> :ok
+  end
+
   defp publish_descriptive_data_change(state, pubsub_topic) do
+    store_state(state)
     Logger.debug("publish descriptive data change for #{pubsub_topic}")
 
     Phoenix.PubSub.broadcast(
@@ -1001,7 +1059,8 @@ defmodule SecantClient.NodeStatem do
     )
   end
 
-  defp publish_secop_conn_state(active, pubsub_topic) do
+  defp publish_secop_conn_state(%{active: active} = state, pubsub_topic) do
+    store_state(state)
     Logger.debug("publish conn state change for #{pubsub_topic} connection is active: #{active}")
 
     Phoenix.PubSub.broadcast(
@@ -1012,6 +1071,7 @@ defmodule SecantClient.NodeStatem do
   end
 
   defp publish_statechange(state, pubsub_topic) do
+    store_state(state)
     Logger.debug("publish statechange for #{pubsub_topic} --> #{state.state}")
 
     Phoenix.PubSub.broadcast(
@@ -1021,7 +1081,9 @@ defmodule SecantClient.NodeStatem do
     )
   end
 
+  # `state` is :connection_failed for a manual connection that failed
   defp publish_new_node(state, pubsub_topic) do
+    if is_map(state), do: store_state(state)
     Logger.debug("publish new node added at: #{pubsub_topic}")
 
     Phoenix.PubSub.broadcast(
