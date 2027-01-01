@@ -86,6 +86,17 @@ defmodule SecantClient.NodeTable do
     ArgumentError -> {:error, :table_not_found}
   end
 
+  # Delete all data reports, for a node that came back with another description:
+  # it sends its current values again when it is activated.
+  def clear_reports(node_id) do
+    with {:ok, table} <- get_table(node_id) do
+      :ets.match_delete(table, {{:data_report, :_, :_}, :_})
+      :ok
+    end
+  rescue
+    ArgumentError -> {:error, :table_not_found}
+  end
+
   # Delete data reports of modules and parameters that are not in the description.
   def prune(node_id, description) do
     modules = description[:modules] || %{}

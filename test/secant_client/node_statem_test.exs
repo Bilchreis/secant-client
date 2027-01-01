@@ -819,6 +819,34 @@ defmodule SecantClient.NodeStatemTest do
     }
   end
 
+  # The connection is lost and comes back. The test is sent what `on_activate`
+  # returns when the node is asked for its values.
+  defp reconnect(ctx, description, on_activate) do
+    test_pid = self()
+    stub(MockTcpConnection, :connected?, fn _id -> false end)
+    inject(ctx.node_id, :socket_disconnected)
+    :ok = wait_for_state(ctx.node_id, :disconnected)
+
+    stub(MockTcpConnection, :send_message, fn _id, message ->
+      case to_string(message) do
+        "describe\n" ->
+          send(self(), {:describe, ".", description, %{}})
+
+        "activate\n" ->
+          send(test_pid, {:activated, on_activate.()})
+          auto_respond(message)
+
+        _other ->
+          auto_respond(message)
+      end
+
+      :ok
+    end)
+
+    stub(MockTcpConnection, :connected?, fn _id -> true end)
+    inject(ctx.node_id, :socket_connected)
+  end
+
   describe "description changes" do
     test "async describe with a new description updates state and broadcasts it", ctx do
       drive_to_initialized(ctx)
@@ -854,7 +882,44 @@ defmodule SecantClient.NodeStatemTest do
       assert get_state_data(ctx.node_id).uuid == old.uuid
     end
 
-    test "a description change drops values of removed modules and parameters", ctx do
+    test "a changed description after a reconnect drops all values from before", ctx do
+      drive_to_initialized(ctx)
+      old_uuid = get_state_data(ctx.node_id).uuid
+      key = {:data_report, :T, :value}
+      error_key = {:data_report, :T, :status}
+      NodeTable.insert(ctx.node_id, key, [1.0, %{t: 1.0}])
+      NodeTable.insert(ctx.node_id, error_key, {:error_report, ["Error", "broken", %{}]})
+      NodeTable.insert(ctx.node_id, :last_update_timestamp, 123)
+
+      reconnect(ctx, description_with(%{T: module_with([:value, :status])}), fn ->
+        # nothing is left when the node is asked for its values ...
+        found = for k <- [key, error_key], do: NodeTable.lookup(ctx.node_id, k)
+        # ... and what it sends is kept, also a value from before
+        NodeTable.insert(ctx.node_id, key, [2.0, %{t: 1.0}])
+        found
+      end)
+
+      assert_receive {:activated, [{:error, :notfound}, {:error, :notfound}]}, 1_000
+      :ok = wait_for_state(ctx.node_id, :initialized)
+      assert get_state_data(ctx.node_id).uuid != old_uuid
+      assert NodeTable.lookup(ctx.node_id, key) == {:ok, [2.0, %{t: 1.0}]}
+      assert NodeTable.lookup(ctx.node_id, :last_update_timestamp) == {:ok, 123}
+    end
+
+    test "the same description after a reconnect keeps the values", ctx do
+      drive_to_initialized(ctx)
+      old_uuid = get_state_data(ctx.node_id).uuid
+      key = {:data_report, :T, :value}
+      NodeTable.insert(ctx.node_id, key, [1.0, %{t: 1.0}])
+
+      reconnect(ctx, minimal_description(), fn -> NodeTable.lookup(ctx.node_id, key) end)
+
+      assert_receive {:activated, {:ok, [1.0, %{t: 1.0}]}}, 1_000
+      :ok = wait_for_state(ctx.node_id, :initialized)
+      assert get_state_data(ctx.node_id).uuid == old_uuid
+    end
+
+    test "a live description change only drops removed modules and parameters", ctx do
       drive_to_initialized(ctx)
 
       NodeTable.insert(ctx.node_id, {:data_report, :T, :value}, [1.0, %{}])
